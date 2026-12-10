@@ -1,0 +1,262 @@
+"""키움 REST 클라이언트 (v29 실전용). 패턴은 저장소 kiwoom.py / bot_office/kiwoom_minute_probe.py 를 따른다:
+브라우저 User-Agent(토큰 발급 au10001 포함 모든 호출), 리다이렉트 미추종, 연속조회 cont-yn/next-key,
+주문 응답 불명은 OrderUnknown 으로 올리고 재전송하지 않는다.
+
+이 프로그램은 토큰 폐기(au10002)를 부르지 않는다. 같은 앱키를 쓰는 매직스플릿의 토큰을 지우지 않기 위해서다.
+필드 이름은 키움 REST 문서 기준이며 실제 서버로는 확인하지 않았다(REPORT 의 '미확인' 참고).
+"""
+import json
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+BASES = {"mock": "https://mockapi.kiwoom.com", "real": "https://api.kiwoom.com"}
+TOKEN_PATH = "/oauth2/token"
+APIS = {
+    "ka10080": "/api/dostk/chart",     # 분봉
+    "kt00001": "/api/dostk/acnt",      # 예수금
+    "kt00018": "/api/dostk/acnt",      # 잔고
+    "ka10075": "/api/dostk/acnt",      # 미체결
+    "ka10076": "/api/dostk/acnt",      # 체결
+    "kt00007": "/api/dostk/acnt",      # 주문체결내역 상세
+    "kt10000": "/api/dostk/ordr",      # 매수
+    "kt10001": "/api/dostk/ordr",      # 매도
+    "kt10003": "/api/dostk/ordr",      # 취소
+}
+ORDER_IDS = ("kt10000", "kt10001", "kt10003")
+CASH_FIELD = "100stk_ord_alow_amt"
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/120.0 Safari/537.36")
+MAX_PAGES = 50
+TOKEN_ERRORS = ("8005", "8001", "8003")      # 토큰 무효/만료로 알려진 코드(미확인), 메시지에 '토큰'도 확인
+
+
+class KiwoomError(Exception):
+    pass
+
+
+class OrderRejected(KiwoomError):
+    """키움이 명확히 거부(return_code != 0). 접수되지 않음."""
+
+
+class OrderUnknown(KiwoomError):
+    """접수 여부 불명. 다시 보내지 말고 미체결·주문내역으로 확인."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def num(raw):
+    try:
+        return abs(float(str(raw).replace(",", "").strip() or "0"))
+    except ValueError:
+        raise KiwoomError("숫자를 읽을 수 없음: %r" % (raw,)) from None
+
+
+def code6(raw):
+    c = str(raw or "").strip()
+    if len(c) == 7 and c[0] in "AJQ":
+        c = c[1:]
+    return c.split("_")[0]
+
+
+def side_of(row):
+    for k in ("io_tp_nm", "trde_tp", "sell_tp", "ord_tp_nm"):
+        t = str(row.get(k) or "")
+        if "매수" in t:
+            return "B"
+        if "매도" in t:
+            return "S"
+    return "?"
+
+
+class Client:
+    def __init__(self, env, appkey_loader, transport=None, sleep=time.sleep, clock=time.time, timeout=10,
+                 retries=3, call_gap=0.4, refresh_before=600, allow_real=False, log=None):
+        if env not in BASES:
+            raise KiwoomError("env 는 mock/real")
+        if env == "real" and not allow_real:
+            raise KiwoomError("실전 서버 접속은 설정 mode/quote_env 로 명시해야 합니다")
+        self.env, self.base = env, BASES[env]
+        self._keys = appkey_loader            # () -> (appkey, secretkey). 발급 때만 부른다
+        self._transport = transport or self._http
+        self._sleep, self._clock = sleep, clock
+        self.timeout, self.retries, self.call_gap, self.refresh_before = timeout, retries, call_gap, refresh_before
+        self.token, self.token_exp = None, 0.0
+        self.token_issues = 0
+        self._last_call = 0.0
+        self.log = log or (lambda *a: None)
+
+    # ---- 전송 ----
+    def _http(self, url, body, headers, timeout):
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json;charset=UTF-8",
+                                              "User-Agent": USER_AGENT, **headers})
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8")), {k.lower(): v for k, v in r.headers.items()}
+
+    def _send(self, path, body, headers):
+        gap = self._clock() - self._last_call
+        if gap < self.call_gap:
+            self._sleep(self.call_gap - gap)
+        try:
+            return self._transport(self.base + path, body, dict(headers, **{"User-Agent": USER_AGENT}), self.timeout)
+        finally:
+            self._last_call = self._clock()
+
+    # ---- 토큰 ----
+    def ensure_token(self, force=False):
+        if not force and self.token and self._clock() < self.token_exp - self.refresh_before:
+            return
+        appkey, secret = self._keys()
+        data, _ = self._send(TOKEN_PATH, {"grant_type": "client_credentials", "appkey": appkey,
+                                          "secretkey": secret}, {"api-id": "au10001"})
+        tok = data.get("token")
+        if not tok:
+            raise KiwoomError("토큰 발급 실패: return_code=%s %s" % (data.get("return_code"), data.get("return_msg")))
+        self.token = tok
+        self.token_issues += 1
+        exp = str(data.get("expires_dt") or "")
+        try:
+            self.token_exp = datetime.strptime(exp, "%Y%m%d%H%M%S").timestamp()
+        except ValueError:
+            self.token_exp = self._clock() + 3600       # 만료시각을 못 읽으면 1시간 뒤 재발급
+        self.log("토큰 발급 (%s, 만료 %s)" % (self.env, exp or "미상"))
+
+    @staticmethod
+    def _token_error(data):
+        rc = str(data.get("return_code"))
+        return rc in TOKEN_ERRORS or "토큰" in str(data.get("return_msg") or "")
+
+    # ---- 조회(재시도 가능) ----
+    def query(self, api_id, body, extra=None):
+        if api_id in ORDER_IDS:
+            raise KiwoomError("주문은 query 로 보낼 수 없음")
+        last = None
+        renewed = False
+        for i in range(self.retries):
+            self.ensure_token()
+            headers = {"authorization": "Bearer " + self.token, "api-id": api_id, **(extra or {})}
+            try:
+                data, h = self._send(APIS[api_id], body, headers)
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as e:
+                last = "%s: %s" % (type(e).__name__, getattr(e, "reason", e))
+                self._sleep(1.0 * (i + 1))
+                continue
+            if str(data.get("return_code")) == "0":
+                return data, h
+            if self._token_error(data) and not renewed:
+                renewed = True
+                self.ensure_token(force=True)
+                continue
+            raise KiwoomError("%s 실패: %s %s" % (api_id, data.get("return_code"), data.get("return_msg")))
+        raise KiwoomError("%s 조회 %d회 실패: %s" % (api_id, self.retries, last))
+
+    def query_all(self, api_id, body, list_key):
+        rows, extra, seen = [], {}, set()
+        for _ in range(MAX_PAGES):
+            data, h = self.query(api_id, body, extra)
+            page = data.get(list_key)
+            if not isinstance(page, list):
+                raise KiwoomError("%s: 응답에 %s 목록이 없음" % (api_id, list_key))
+            rows.extend(page)
+            if h.get("cont-yn") != "Y":
+                return rows
+            key = h.get("next-key")
+            if not key or key in seen:
+                raise KiwoomError("%s: 연속조회 키 이상" % api_id)
+            seen.add(key)
+            extra = {"cont-yn": "Y", "next-key": key}
+        raise KiwoomError("%s: 연속조회 %d쪽 초과" % (api_id, MAX_PAGES))
+
+    # ---- 시세 ----
+    def minute_bars(self, code):
+        """-> [(YYYYMMDDHHMMSS, o, h, l, c, v)] 오래된 것부터. 첫 쪽(최근 약 900봉)만 읽는다."""
+        data, _ = self.query("ka10080", {"stk_cd": code, "tic_scope": "1", "upd_stkpc_tp": "1"})
+        out = []
+        for it in data.get("stk_min_pole_chart_qry") or []:
+            t = str(it.get("cntr_tm", "")).strip()
+            if len(t) != 14 or not t.isdigit():
+                continue
+            o, h, l, c = (num(it.get(k)) for k in ("open_pric", "high_pric", "low_pric", "cur_prc"))
+            v = num(it.get("trde_qty"))
+            if min(o, h, l, c) <= 0 or h < max(o, c) or l > min(o, c):
+                continue
+            out.append((t, o, h, l, c, v))
+        out.sort()
+        return out
+
+    # ---- 계좌 ----
+    def orderable_cash(self):
+        data, _ = self.query("kt00001", {"qry_tp": "3"})
+        return num(data.get(CASH_FIELD))
+
+    def holdings(self):
+        """{code: (보유수량 rmnd_qty, 매매가능수량 trde_able_qty)}"""
+        res = {}
+        for r in self.query_all("kt00018", {"qry_tp": "1", "dmst_stex_tp": "KRX"}, "acnt_evlt_remn_indv_tot"):
+            c = code6(r.get("stk_cd"))
+            q = int(num(r.get("rmnd_qty")))
+            able = r.get("trde_able_qty")
+            a = int(num(able)) if able not in (None, "") else q
+            if q:
+                pq, pa = res.get(c, (0, 0))
+                res[c] = (pq + q, pa + a)
+        return res
+
+    def open_orders(self):
+        rows = self.query_all("ka10075", {"all_stk_tp": "0", "trde_tp": "0", "stk_cd": "", "stex_tp": "0"}, "oso")
+        return [dict(ord_no=str(r.get("ord_no", "")).strip(), code=code6(r.get("stk_cd")), side=side_of(r),
+                     qty=int(num(r.get("ord_qty"))), remain=int(num(r.get("oso_qty"))),
+                     price=num(r.get("ord_pric")), raw=r) for r in rows]
+
+    def order_history(self, ymd):
+        rows = self.query_all("kt00007", {"ord_dt": ymd, "qry_tp": "1", "stk_bond_tp": "0", "sell_tp": "0",
+                                          "stk_cd": "", "fr_ord_no": "", "dmst_stex_tp": "%"},
+                              "acnt_ord_cntr_prps_dtl")
+        return [dict(ord_no=str(r.get("ord_no", "")).strip(), code=code6(r.get("stk_cd")), side=side_of(r),
+                     qty=int(num(r.get("ord_qty"))), filled=int(num(r.get("cntr_qty"))),
+                     avg_px=num(r.get("cntr_uv")), remain=int(num(r.get("ord_remnq"))),
+                     price=num(r.get("ord_uv")), orig=str(r.get("ori_ord") or "").strip(), raw=r) for r in rows]
+
+    def fills(self):
+        rows = self.query_all("ka10076", {"stk_cd": "", "qry_tp": "0", "sell_tp": "0", "ord_no": "",
+                                          "stex_tp": "0"}, "cntr")
+        return [dict(ord_no=str(r.get("ord_no", "")).strip(), code=code6(r.get("stk_cd")),
+                     qty=int(num(r.get("cntr_qty"))), price=num(r.get("cntr_pric"))) for r in rows]
+
+    # ---- 주문(재시도 없음) ----
+    def _order(self, api_id, body):
+        self.ensure_token()
+        headers = {"authorization": "Bearer " + self.token, "api-id": api_id}
+        try:
+            data, _ = self._send(APIS[api_id], body, headers)
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500 and e.code != 408:
+                raise OrderRejected("%s HTTP %s" % (api_id, e.code)) from None
+            raise OrderUnknown("%s 응답 불명: HTTP %s" % (api_id, e.code)) from None
+        except Exception as e:      # 타임아웃·연결 끊김: 접수됐을 수 있음
+            raise OrderUnknown("%s 응답 불명: %s" % (api_id, type(e).__name__)) from None
+        rc = data.get("return_code")
+        if rc is None:
+            raise OrderUnknown("%s 응답에 return_code 없음" % api_id)
+        if str(rc) != "0":
+            raise OrderRejected("%s 거부: %s %s" % (api_id, rc, data.get("return_msg")))
+        if not data.get("ord_no"):
+            raise OrderUnknown("%s 응답에 주문번호 없음" % api_id)
+        return str(data["ord_no"])
+
+    def limit_order(self, side, code, qty, price):
+        if side not in ("B", "S") or type(qty) is not int or qty < 1 or price <= 0 or price != int(price):
+            raise OrderRejected("잘못된 주문 %s %s %s" % (side, qty, price))
+        return self._order("kt10000" if side == "B" else "kt10001",
+                           {"dmst_stex_tp": "KRX", "stk_cd": code, "ord_qty": str(qty),
+                            "ord_uv": str(int(price)), "trde_tp": "0", "cond_uv": ""})
+
+    def cancel(self, code, ord_no):
+        """잔량 전부 취소(cncl_qty=0)."""
+        return self._order("kt10003", {"dmst_stex_tp": "KRX", "orig_ord_no": ord_no, "stk_cd": code,
+                                       "cncl_qty": "0"})

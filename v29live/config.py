@@ -1,0 +1,178 @@
+"""설정 파일(JSON) 읽기·검증·한 값 고쳐 쓰기. 비밀값(키·토큰)은 파일 경로로만 받고 이 모듈은 열지 않는다."""
+import copy
+import json
+import os
+import re
+import tempfile
+
+MODES = ("dryrun", "mock", "real")
+REAL_CONFIRM = "REAL-ORDERS-ON"
+MIN_SEED = 500_000
+MAX_SEED = 1_000_000_000
+RATIO_RANGE = (0.05, 0.40)
+CODE_RE = re.compile(r"^[0-9A-Z]{6}$")
+
+DEFAULTS = {
+    "mode": "dryrun",
+    "real_confirm": "",
+    "quote_env": "mock",
+    "account_label": "",
+    "kiwoom": {"appkey_file": "", "secretkey_file": "", "timeout_s": 10, "query_retries": 3,
+               "call_gap_s": 0.4, "token_refresh_before_s": 600},
+    "db_path": "v29live.db",
+    "db_synchronous": "FULL",
+    "lock_path": "v29live.lock",
+    "log_path": "v29live.log",
+    "market": {"start": "08:58", "end": "15:40", "bar_label": "auto", "bar_settle_s": 3,
+               "max_quote_age_s": 75, "special_sessions": {}},
+    "risk": {"daily_loss_limit_krw": None, "daily_loss_limit_pct": 5.0, "max_consecutive_errors": 5,
+             "min_cash_reserve_krw": 0, "unknown_order_grace_bars": 3, "cancel_wait_bars": 3},
+    "exclude_symbols": [],
+    "telegram": {"token_file": "", "token": "", "chat_id": "", "allowed_user_ids": [],
+                 "input_timeout_s": 300, "confirm_timeout_s": 120, "poll": True},
+    "symbols": [],
+}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _merge(base, over):
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        out[k] = _merge(base[k], v) if isinstance(base.get(k), dict) and isinstance(v, dict) else v
+    return out
+
+
+def validate_seed(v):
+    if v is None or v == "":
+        raise ConfigError("seed 가 비어 있음: 종목 시드(원)를 설정해야 시작합니다")
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        raise ConfigError("seed 숫자가 아님: %r" % (v,)) from None
+    if x != int(x):
+        raise ConfigError("seed 는 원 단위 정수: %r" % (v,))
+    if x < MIN_SEED:
+        raise ConfigError("seed %s원 < 최소 %s원" % (format(int(x), ","), format(MIN_SEED, ",")))
+    if x > MAX_SEED:
+        raise ConfigError("seed %s원 > 최대 %s원" % (format(int(x), ","), format(MAX_SEED, ",")))
+    return int(x)
+
+
+def validate_ratio(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        raise ConfigError("core_ratio 숫자가 아님: %r" % (v,)) from None
+    lo, hi = RATIO_RANGE
+    if not lo <= x <= hi:
+        raise ConfigError("core_ratio %s 범위 밖 (%s~%s)" % (x, lo, hi))
+    return x
+
+
+def validate(c):
+    if c["mode"] not in MODES:
+        raise ConfigError("mode 는 %s 중 하나" % (MODES,))
+    if c["mode"] == "real" and c.get("real_confirm") != REAL_CONFIRM:
+        raise ConfigError('mode=real 은 real_confirm="%s" 를 함께 적어야 합니다' % REAL_CONFIRM)
+    if c["quote_env"] not in ("mock", "real"):
+        raise ConfigError("quote_env 는 mock/real")
+    if c["mode"] == "mock" and c["quote_env"] != "mock":
+        raise ConfigError("mode=mock 은 quote_env=mock 이어야 합니다 (모의 계좌는 모의 서버만)")
+    if c["market"]["bar_label"] not in ("auto", "start", "end"):
+        raise ConfigError("market.bar_label 은 auto/start/end")
+    if not c["symbols"]:
+        raise ConfigError("symbols 가 비어 있음")
+    seen = set()
+    excl = {str(x) for x in c.get("exclude_symbols") or []}
+    for s in c["symbols"]:
+        code = str(s.get("code", ""))
+        if not CODE_RE.match(code):
+            raise ConfigError("종목코드 형식 이상: %r" % code)
+        if code in seen:
+            raise ConfigError("같은 종목이 두 번: %s" % code)
+        if code in excl:
+            raise ConfigError("%s 는 exclude_symbols(다른 프로그램이 다루는 종목)에 있어 거부" % code)
+        seen.add(code)
+        s["code"] = code
+        s["seed"] = validate_seed(s.get("seed"))
+        s["core_ratio"] = validate_ratio(s.get("core_ratio", 0.19))
+        if s.get("market", "KOSPI") not in ("KOSPI", "KOSDAQ"):
+            raise ConfigError("%s market 은 KOSPI/KOSDAQ" % code)
+        s.setdefault("market", "KOSPI")
+        if not isinstance(s.get("etf"), bool):
+            raise ConfigError("%s etf 는 true/false 로 명시" % code)
+        s.setdefault("enabled", True)
+        s.setdefault("name", code)
+    r = c["risk"]
+    if r["daily_loss_limit_krw"] is None and r["daily_loss_limit_pct"] is None:
+        raise ConfigError("risk.daily_loss_limit_krw 또는 daily_loss_limit_pct 중 하나는 있어야 합니다")
+    t = c["telegram"]
+    t["allowed_user_ids"] = [int(x) for x in t.get("allowed_user_ids") or []]
+    return c
+
+
+def load(path):
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    c = validate(_merge(DEFAULTS, raw))
+    c["_path"] = os.path.abspath(path)
+    return c
+
+
+def write_symbol_value(path, code, field, value):
+    """설정 파일에서 한 종목의 한 값만 바꿔 원자적으로 다시 쓴다(텔레그램 변경 영속). -> 이전 값"""
+    if field not in ("seed", "core_ratio"):
+        raise ConfigError("바꿀 수 없는 항목: %s" % field)
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    old = None
+    for s in raw.get("symbols", []):
+        if str(s.get("code")) == code:
+            old = s.get(field)
+            s[field] = value
+            break
+    else:
+        raise ConfigError("설정 파일에 %s 가 없음" % code)
+    validate(_merge(DEFAULTS, json.loads(json.dumps(raw))))   # 고친 결과도 검증을 통과해야 쓴다
+    _atomic_write(path, raw)
+    return old
+
+
+def _atomic_write(path, raw):
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".cfg-", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(raw, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def add_symbol(path, spec):
+    """설정 파일 symbols 끝에 한 종목 추가(검증 통과 시에만). 다음 재시작 때 반영."""
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    raw.setdefault("symbols", []).append({k: spec[k] for k in ("code", "seed", "core_ratio", "market", "etf", "enabled")})
+    validate(_merge(DEFAULTS, json.loads(json.dumps(raw))))
+    _atomic_write(path, raw)
+
+
+def read_secret_file(path, what):
+    """실행 시점에만 읽는다. 값은 로그·예외 메시지에 넣지 않는다."""
+    if not path:
+        raise ConfigError("%s 경로가 없음" % what)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            v = f.read().strip()
+    except OSError as e:
+        raise ConfigError("%s 파일을 읽을 수 없음: %s (%s)" % (what, path, e.strerror or type(e).__name__)) from None
+    if not v:
+        raise ConfigError("%s 파일이 비어 있음: %s" % (what, path))
+    return v

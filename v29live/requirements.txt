@@ -1,0 +1,2 @@
+# kiwoom-v29-live: Python 3.10 이상, 표준 라이브러리만 사용 (pip 설치할 외부 패키지 없음).
+# 서버: Python 3.10 (Ubuntu/Debian 의 python3). 시험: python3 -X utf8 -m unittest discover -s v29live/tests -t .

@@ -1,0 +1,47 @@
+{
+  "mode": "dryrun",
+  "real_confirm": "",
+  "quote_env": "mock",
+  "account_label": "",
+  "kiwoom": {
+    "appkey_file": "",
+    "secretkey_file": "",
+    "timeout_s": 10,
+    "query_retries": 3,
+    "call_gap_s": 0.4,
+    "token_refresh_before_s": 600
+  },
+  "db_path": "/var/lib/kiwoom-v29-live/v29live.db",
+  "db_synchronous": "FULL",
+  "lock_path": "/var/lib/kiwoom-v29-live/v29live.lock",
+  "log_path": "/var/lib/kiwoom-v29-live/v29live.log",
+  "market": {
+    "start": "08:58",
+    "end": "15:40",
+    "bar_label": "auto",
+    "bar_settle_s": 3,
+    "max_quote_age_s": 75,
+    "special_sessions": {"2027-01-04": ["10:00", "15:30"]}
+  },
+  "risk": {
+    "daily_loss_limit_krw": null,
+    "daily_loss_limit_pct": 5.0,
+    "max_consecutive_errors": 5,
+    "min_cash_reserve_krw": 0,
+    "unknown_order_grace_bars": 3,
+    "cancel_wait_bars": 3
+  },
+  "exclude_symbols": [],
+  "telegram": {
+    "token_file": "",
+    "chat_id": "",
+    "allowed_user_ids": [],
+    "input_timeout_s": 300,
+    "confirm_timeout_s": 120,
+    "poll": true
+  },
+  "symbols": [
+    {"code": "475050", "name": "ACE KPOP포커스", "seed": 1000000, "core_ratio": 0.19,
+     "market": "KOSPI", "etf": true, "enabled": true}
+  ]
+}
