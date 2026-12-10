@@ -3,7 +3,8 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from v29live import config as C
 from v29live import engine_v29 as v29
@@ -385,6 +386,39 @@ class Client_(unittest.TestCase):
         c.orderable_cash()
         self.assertEqual(fake.tokens, 2)
         self.assertNotIn("au10002", [a for a, _ in fake.calls])   # 토큰 폐기는 부르지 않는다
+
+    def test_token_refresh_uses_kst_expiry_on_utc_host(self):
+        from .fake_kiwoom import FakeKiwoom
+
+        class UTCSystemDatetime(datetime):
+            def timestamp(self):
+                # Simulate a UTC host's treatment of naive datetimes.
+                if self.tzinfo is None:
+                    return self.replace(tzinfo=timezone.utc).timestamp()
+                return super().timestamp()
+
+        now = datetime(2025, 6, 2, tzinfo=timezone.utc)
+        fake = FakeKiwoom({}, lambda: now)
+        client = Client("mock", lambda: ("A", "B"), transport=fake,
+                        clock=lambda: now.timestamp(), call_gap=0)
+        expiry = datetime(2025, 6, 3, tzinfo=timezone.utc)
+        refresh_at = expiry - timedelta(seconds=client.refresh_before)
+
+        with patch("v29live.kiwoom_client.datetime", UTCSystemDatetime):
+            client.ensure_token()
+            self.assertEqual(client.token_exp, expiry.timestamp())
+            self.assertEqual(fake.tokens, 1)
+
+            now = refresh_at - timedelta(seconds=1)
+            client.ensure_token()
+            self.assertEqual(fake.tokens, 1)
+
+            now = refresh_at
+            client.ensure_token()
+            self.assertEqual(fake.tokens, 2)
+            self.assertEqual(client.token_exp, (now + timedelta(hours=24)).timestamp())
+            client.ensure_token()
+            self.assertEqual(fake.tokens, 2)
 
     def test_token_error_reissues_once(self):
         now = datetime(2025, 6, 2, 9, 0, tzinfo=KST)

@@ -80,7 +80,7 @@ class FakeKiwoom:
         self.calls.append((api, dict(body)))
         if path == "/oauth2/token":
             self.tokens += 1
-            exp = (self.now() + timedelta(hours=24)).strftime("%Y%m%d%H%M%S")
+            exp = (self.now().astimezone(KST) + timedelta(hours=24)).strftime("%Y%m%d%H%M%S")
             return {"return_code": 0, "token": "tok%d" % self.tokens, "expires_dt": exp}, {}
         if not headers.get("authorization", "").startswith("Bearer tok"):
             return {"return_code": 3, "return_msg": "no token"}, {}

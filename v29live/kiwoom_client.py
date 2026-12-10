@@ -10,7 +10,9 @@ import re
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
+KST = timezone(timedelta(hours=9))
 
 BASES = {"mock": "https://mockapi.kiwoom.com", "real": "https://api.kiwoom.com"}
 TOKEN_PATH = "/oauth2/token"
@@ -129,7 +131,7 @@ class Client:
         self.token_issues += 1
         exp = str(data.get("expires_dt") or "")
         try:
-            self.token_exp = datetime.strptime(exp, "%Y%m%d%H%M%S").timestamp()
+            self.token_exp = datetime.strptime(exp, "%Y%m%d%H%M%S").replace(tzinfo=KST).timestamp()
         except ValueError:
             self.token_exp = self._clock() + 3600       # 만료시각을 못 읽으면 1시간 뒤 재발급
         self.log("토큰 발급 (%s, 만료 %s)" % (self.env, exp or "미상"))

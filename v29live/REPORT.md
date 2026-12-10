@@ -280,3 +280,7 @@ python3 -X utf8 -m v29live --config … --clear-halt 475050   # 점검 뒤 종�
 1. GCP의 `~/workspace/backtest-hybrid-domestic/v29-r2/extracted/src/v29.py`에 대해 `sha256sum`을 실행하여 위 로컬 SHA-256과 같은지 확인해 주시겠습니까? Hanam PC에서 해당 SSH 대상으로 사용할 개인 키를 확인하지 못해 서버 파일을 읽지 않았습니다.
 2. GCP의 `python3.10 --version` 및 `python3.10 -X utf8 -m unittest discover -s v29live/tests -t .` 결과를 공유해 주시겠습니까? Hanam PC의 `py -3.10`에는 사용할 런타임이 없습니다.
 3. 별도 Kiwoom 모의 자격증명과 `env == "mock"` 설정을 확인한 뒤 `mockapi.kiwoom.com`의 조회 응답, 특히 취소 후 `kt00007` 원주문 잔량과 `ka10076` 체결 지연·날짜 범위를 검증해 주시겠습니까? Hanam PC에서 모의 자격증명을 확인하지 못했으며 로컬 시험은 인프로세스 전송 함수로 수행했습니다.
+
+## 14. GCP Round 2 token expiry follow-up
+
+Muse confirmed the engine source hash against the local extract. The UTC GCP run on Python 3.10.12 exposed a token refresh failure. The client now converts Kiwoom's KST expiry to epoch seconds using an explicit UTC+09:00 offset. The UTC regression check exercises the ten-minute refresh boundary with the fake server. See [VERIFY.md](VERIFY.md#6-round-2-gcp-confirmation-and-kst-token-expiry) for local results and the pending GCP re-test.

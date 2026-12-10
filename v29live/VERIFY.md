@@ -218,3 +218,39 @@ OK
 1. 서버 원본 `src/v29.py`에 `sha256sum`을 실행해 로컬 대조값 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`과 비교해 주시겠습니까?
 2. GCP의 Python 3.10 인터프리터에서 위 unittest 명령을 실행해 주시겠습니까? Hanam PC에서는 3.12.10 실행과 3.10 문법 파싱까지 확인했습니다.
 3. 별도 모의 자격증명 및 `env == "mock"`으로 `mockapi.kiwoom.com`의 취소 후 이력 잔량, 체결 조회 지연·날짜 범위 및 보유를 대조해 주시겠습니까? Hanam PC에는 확인된 모의 자격증명이 없었습니다.
+
+## 6. Round 2 GCP confirmation and KST token expiry
+
+- Muse confirmed that the GCP engine source and the local extract match SHA-256 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`. The checked-out `v29live/engine_v29.py` has the same hash.
+- Muse's baseline report from the UTC GCP host (Python 3.10.12) listed 70 tests, 69 passed, 1 failure in `test_browser_ua_on_every_call_and_token_reuse`, and 1 skipped. Those outcome counts sum to 71, so the exact baseline pass count is unconfirmed.
+- Kiwoom's `expires_dt` is KST wall time. The previous parser interpreted it in the host's timezone, putting expiry 32,400 seconds late on UTC hosts. The client now attaches UTC+09:00 before converting to epoch seconds. The fake server formats the expiry in KST even when its injected clock is UTC.
+- The UTC simulation checks the exact expiry epoch, reuse one second before the ten-minute refresh threshold, refresh at the threshold, and reuse of the replacement token. With the base client it failed with `1748941200.0 != 1748908800.0`. The audit of datetime conversions in `v29live/` found no further host-timezone bugs. All 20 Python files parsed with `ast.parse(feature_version=(3, 10))`.
+- Hanam PC has no GCP SSH key for this host, so the fixed commit still needs Muse's Python 3.10.12 run on GCP. Run the focused client tests and full suite there with the fake transport.
+
+```sh
+python3.10 -X utf8 -m unittest -v v29live.tests.test_safety.Client_
+python3.10 -X utf8 -m unittest discover -s v29live/tests -t .
+```
+
+### Local verification on Windows, Python 3.12.10
+
+The skipped test requires the original minute-data and reference fills files.
+
+```text
+> python -X utf8 -m unittest -v v29live.tests.test_safety.Client_
+Ran 7 tests in 0.007s
+
+OK
+
+> python -X utf8 -m unittest discover -s v29live/tests -t .
+Ran 71 tests in 91.647s
+
+OK (skipped=1)
+
+> python -X utf8 -m pytest -q
+...s.............................................................. [ 92%]
+.....                                                                    [100%]
+70 passed, 1 skipped, 6 subtests passed in 96.35s (0:01:36)
+```
+
+`detect-secrets` 1.5.0 scanned all 29 tracked files. Its sole alert was a SHA-256 fixture checksum in `v29live/tests/test_engine_repro.py`.
