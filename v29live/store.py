@@ -20,7 +20,7 @@ create table if not exists tg_confirm (nonce text primary key, chat text, user t
 create table if not exists pending_settings (code text, field text, value text, at text, ref text,
   primary key (code, field));
 """
-OPEN_STATES = ("SENDING", "ACCEPTED", "UNKNOWN", "CANCELING")
+OPEN_STATES = ("SENDING", "ACCEPTED", "UNKNOWN", "CANCELING", "HALT")
 
 
 class Store:

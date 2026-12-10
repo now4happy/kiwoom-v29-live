@@ -6,6 +6,7 @@
 필드 이름은 키움 REST 문서 기준이며 실제 서버로는 확인하지 않았다(REPORT 의 '미확인' 참고).
 """
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -54,6 +55,13 @@ def num(raw):
         return abs(float(str(raw).replace(",", "").strip() or "0"))
     except ValueError:
         raise KiwoomError("숫자를 읽을 수 없음: %r" % (raw,)) from None
+
+
+def share_count(raw):
+    value = str(raw).strip()
+    if re.fullmatch(r"\+?[0-9]{1,20}", value):
+        return int(value)
+    return None
 
 
 def code6(raw):
@@ -199,34 +207,34 @@ class Client:
         res = {}
         for r in self.query_all("kt00018", {"qry_tp": "1", "dmst_stex_tp": "KRX"}, "acnt_evlt_remn_indv_tot"):
             c = code6(r.get("stk_cd"))
-            q = int(num(r.get("rmnd_qty")))
-            able = r.get("trde_able_qty")
-            a = int(num(able)) if able not in (None, "") else q
-            if q:
-                pq, pa = res.get(c, (0, 0))
-                res[c] = (pq + q, pa + a)
+            q = share_count(r.get("rmnd_qty"))
+            if q is None:
+                raise KiwoomError("kt00018: 보유수량(rmnd_qty) 누락 또는 형식 오류")
+            a = share_count(r.get("trde_able_qty"))
+            pq, pa = res.get(c, (0, 0))
+            res[c] = (pq + q, pa + a if pa is not None and a is not None else None)
         return res
 
     def open_orders(self):
         rows = self.query_all("ka10075", {"all_stk_tp": "0", "trde_tp": "0", "stk_cd": "", "stex_tp": "0"}, "oso")
         return [dict(ord_no=str(r.get("ord_no", "")).strip(), code=code6(r.get("stk_cd")), side=side_of(r),
                      qty=int(num(r.get("ord_qty"))), remain=int(num(r.get("oso_qty"))),
-                     price=num(r.get("ord_pric")), raw=r) for r in rows]
+                     price=num(r.get("ord_pric")), orig=str(r.get("orig_ord_no") or "").strip(), raw=r) for r in rows]
 
     def order_history(self, ymd):
         rows = self.query_all("kt00007", {"ord_dt": ymd, "qry_tp": "1", "stk_bond_tp": "0", "sell_tp": "0",
                                           "stk_cd": "", "fr_ord_no": "", "dmst_stex_tp": "%"},
                               "acnt_ord_cntr_prps_dtl")
         return [dict(ord_no=str(r.get("ord_no", "")).strip(), code=code6(r.get("stk_cd")), side=side_of(r),
-                     qty=int(num(r.get("ord_qty"))), filled=int(num(r.get("cntr_qty"))),
-                     avg_px=num(r.get("cntr_uv")), remain=int(num(r.get("ord_remnq"))),
+                     qty=int(num(r.get("ord_qty"))), filled=share_count(r.get("cntr_qty")),
+                     avg_px=num(r.get("cntr_uv")), remain=share_count(r.get("ord_remnq")),
                      price=num(r.get("ord_uv")), orig=str(r.get("ori_ord") or "").strip(), raw=r) for r in rows]
 
     def fills(self):
         rows = self.query_all("ka10076", {"stk_cd": "", "qry_tp": "0", "sell_tp": "0", "ord_no": "",
                                           "stex_tp": "0"}, "cntr")
         return [dict(ord_no=str(r.get("ord_no", "")).strip(), code=code6(r.get("stk_cd")),
-                     qty=int(num(r.get("cntr_qty"))), price=num(r.get("cntr_pric"))) for r in rows]
+                     qty=share_count(r.get("cntr_qty")), price=num(r.get("cntr_pric"))) for r in rows]
 
     # ---- 주문(재시도 없음) ----
     def _order(self, api_id, body):

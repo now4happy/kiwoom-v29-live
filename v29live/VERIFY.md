@@ -1,4 +1,6 @@
-# VERIFY — kiwoom-v29-live v1
+# VERIFY — kiwoom-v29-live
+
+§1–4는 기본 커밋의 검증 기록입니다. Round 2 재검증은 §5에 있습니다.
 
 방: 하이브리드 백테스트
 
@@ -104,3 +106,115 @@ F 잠금 켬/끔 (같은 475050 데이터, 시드 60,000,000, 2024-01-30~2026-11
 | 키·토큰·chat_id 값 | `config.example.json` 은 모두 빈 값. 시험 파일에만 가짜 값(`TEST-TOKEN`, `tok1`, `APPKEY-FAKE`) |
 | `.gitignore` | 실제 `config.json`·`*.local.json`, `*.db`/`-wal`/`-shm`, `*.log`, `*.lock`, `*.jsonl`, 키·시크릿·토큰 이름의 파일, `.env`, `__pycache__`, `*.pyc`, `*.csv`, `verify_out/` 제외 |
 | systemd 유닛 | 사용자 `CHANGE_ME_USER`, 키 경로는 일반 예시 경로(`/etc/kiwoom-v29-live/…`) |
+
+## 5. Round 2 재검증
+
+### 환경 및 전체 시험
+
+- Windows, Python 3.12.10. `py -3.10 --version` 결과는 `No suitable Python runtime found`였습니다. 20개 Python 파일은 `ast.parse(feature_version=(3,10))`로 파싱됐습니다.
+- 주문과 텔레그램 시험의 전송은 모두 인프로세스 가짜 전송입니다. 계정 자격증명으로 키움 인증·조회·주문을 보내거나 서버에 접속·배포하지 않았습니다. 별도 mock 자격증명 또는 명시적으로 mock에 연결된 설정을 확인하지 못했습니다.
+- 전체 시험에서 건너뛴 1건은 환경변수로 원본 분봉과 비교 체결 파일을 지정하는 재현 시험입니다. 원본 파일을 읽기 전용으로 지정해 별도로 통과했습니다.
+
+```text
+> py -3.12 -X utf8 -m unittest discover -s v29live/tests -t .
+Ran 70 tests in 117.906s
+
+OK (skipped=1)
+
+> py -3.12 -X utf8 -m pytest -q
+...s.............................................................. [ 94%]
+....                                                                     [100%]
+69 passed, 1 skipped, 6 subtests passed in 117.15s (0:01:57)
+```
+
+pytest는 임시 디렉터리에 설치하고 그 경로를 `PYTHONPATH`로 지정했습니다. 6개 하위 시험은 잘못된 매매가능수량의 별도 입력값입니다.
+
+```powershell
+$fixture = Join-Path $env:TEMP 'v29d3_check/run'
+$env:V29_REPRO_CSV = Join-Path $fixture 'data/475050_1min_2024-2026_raw.csv'
+$env:V29_REPRO_FILLS = Join-Path $fixture 'out/fills_475050.csv'
+py -3.12 -X utf8 -m unittest -v v29live.tests.test_engine_repro.RealDataRepro
+```
+
+```text
+test_475050_fills_byte_identical (v29live.tests.test_engine_repro.RealDataRepro.test_475050_fills_byte_identical) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 19.890s
+
+OK
+```
+
+분봉 SHA-256 `53fcb1b95928c0681ff26e8b4b073edcb26203a1190218ca1e00d7185aae992f`, 참조 체결 SHA-256 `5423a144a6494fb37bd4f2e87bd4461e5ae485c71d13e4d7990afe9ac14fa46f`.
+
+### 고장 주입 시험
+
+| 고장 | 시험에서 확인한 주문 차단 |
+|---|---|
+| 빈 주문이력 | 체결이 조회돼도 신규 전송은 0건. 원주문을 유지하고 허용 조회 횟수를 넘으면 종목을 중지합니다. |
+| 체결 조회 지연 | 부분 체결이 이력과 보유에 먼저 반영돼도 신규 전송은 0건. 체결 조회가 돌아온 뒤 2주를 정확히 반영합니다. |
+| 취소 응답 불명 | 미체결이 남은 여러 주기에서 신규 전송은 0건이고 취소는 처음 1회만 전송합니다. |
+| 매매가능수량 누락 | 보유 5주인 매도 요청을 `BLOCKED`로 저장하고 주문을 전송하지 않습니다. |
+
+여기에 응답 불명 HALT 후 SQLite 재시작, 늦게 드러난 주문의 체결 정리, 미접수 타임아웃, 다음 세션의 미정리 연결 보존, 다종목 1회 평가 및 재조회 시각, 부분 체결량 대조를 함께 실행했습니다.
+
+```powershell
+py -3.12 -X utf8 -m unittest -v v29live.tests.test_round2 v29live.tests.test_safety.Orders.test_timeout_before_accept_halts_symbol v29live.tests.test_safety.Orders.test_partial_fill_recorded_exactly
+```
+
+```text
+test_delayed_fill_query_blocks_new_order_until_partial_fill_confirmed (v29live.tests.test_round2.Round2.test_delayed_fill_query_blocks_new_order_until_partial_fill_confirmed) ... [PARTIAL] #1 475050 2/684주 체결 @10000.00
+ok
+test_empty_and_malformed_tradeable_quantities_block_sell (v29live.tests.test_round2.Round2.test_empty_and_malformed_tradeable_quantities_block_sell) ... [ORDER-SKIP] 475050 S 5주 @10000: 매매가능수량(trde_able_qty) 누락 또는 형식 오류
+[ORDER-SKIP] 475050 S 5주 @10000: 매매가능수량(trde_able_qty) 누락 또는 형식 오류
+[ORDER-SKIP] 475050 S 5주 @10000: 매매가능수량(trde_able_qty) 누락 또는 형식 오류
+[ORDER-SKIP] 475050 S 5주 @10000: 매매가능수량(trde_able_qty) 누락 또는 형식 오류
+[ORDER-SKIP] 475050 S 5주 @10000: 매매가능수량(trde_able_qty) 누락 또는 형식 오류
+[ORDER-SKIP] 475050 S 5주 @10000: 매매가능수량(trde_able_qty) 누락 또는 형식 오류
+ok
+test_empty_history_blocks_new_order_despite_fills (v29live.tests.test_round2.Round2.test_empty_history_blocks_new_order_despite_fills) ... 475050 주문 중지: 주문이력(kt00007)에 일치하는 주문 없음
+ok
+test_missing_tradeable_quantity_blocks_sell_at_broker (v29live.tests.test_round2.Round2.test_missing_tradeable_quantity_blocks_sell_at_broker) ... [ORDER-SKIP] 475050 S 5주 @10000: 매매가능수량(trde_able_qty) 누락 또는 형식 오류
+ok
+test_multisymbol_tick_isolates_pending_order_and_respects_schedule (v29live.tests.test_round2.Round2.test_multisymbol_tick_isolates_pending_order_and_respects_schedule) ... [ORDER-UNKNOWN] #1 475050: kt10000 응답 불명: TimeoutError (재전송하지 않고 조회로 확인)
+ok
+test_unknown_cancel_response_blocks_new_order_across_cycles (v29live.tests.test_round2.Round2.test_unknown_cancel_response_blocks_new_order_across_cycles) ... 475050 주문 중지: 취소 확인 대기 (주문번호 0001001)
+ok
+test_unknown_order_halt_survives_restart_and_reconciles_late_evidence (v29live.tests.test_round2.Round2.test_unknown_order_halt_survives_restart_and_reconciles_late_evidence) ... [ORDER-UNKNOWN] #1 475050: kt10000 응답 불명: TimeoutError (재전송하지 않고 조회로 확인)
+475050 주문 중지: 응답 불명 주문 후보 0건, 미연결 체결 0건, 보유 0/DB 0주
+[ORDER-FOUND] #1 주문번호 0001001
+ok
+test_unresolved_order_remains_linked_on_next_session (v29live.tests.test_round2.Round2.test_unresolved_order_remains_linked_on_next_session) ... [ORDER-UNKNOWN] #1 475050: kt10000 응답 불명: TimeoutError (재전송하지 않고 조회로 확인)
+ok
+test_timeout_before_accept_halts_symbol (v29live.tests.test_safety.Orders.test_timeout_before_accept_halts_symbol) ... [ORDER-UNKNOWN] #1 475050: kt10000 응답 불명: TimeoutError (재전송하지 않고 조회로 확인)
+475050 주문 중지: 응답 불명 주문 후보 0건, 미연결 체결 0건, 보유 0/DB 0주
+ok
+test_partial_fill_recorded_exactly (v29live.tests.test_safety.Orders.test_partial_fill_recorded_exactly) ... [PARTIAL] #1 475050 100/683주 체결 @10010.00
+[PARTIAL] #2 475050 100/683주 체결 @9885.00
+[PARTIAL] #6 475050 100/674주 체결 @10100.00
+[PARTIAL] #9 475050 100/668주 체결 @10225.00
+[PARTIAL] #10 475050 100/668주 체결 @10115.00
+[PARTIAL] #11 475050 100/676주 체결 @9995.00
+[PARTIAL] #12 475050 100/684주 체결 @9750.00
+[PARTIAL] #14 475050 100/694주 체결 @9745.00
+[PARTIAL] #16 475050 100/689주 체결 @9815.00
+[PARTIAL] #17 475050 100/701주 체결 @9590.00
+[PARTIAL] #19 475050 100/705주 체결 @9580.00
+[PARTIAL] #20 475050 100/713주 체결 @9320.00
+[PARTIAL] #22 475050 100/733주 체결 @9130.00
+[PARTIAL] #24 475050 100/735주 체결 @9190.00
+[PARTIAL] #28 475050 100/724주 체결 @9175.00
+[PARTIAL] #30 475050 100/729주 체결 @9185.00
+ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 22.010s
+
+OK
+```
+
+### Muse에게 묻는 질문
+
+1. 서버 원본 `src/v29.py`에 `sha256sum`을 실행해 로컬 대조값 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`과 비교해 주시겠습니까?
+2. GCP의 Python 3.10 인터프리터에서 위 unittest 명령을 실행해 주시겠습니까? Hanam PC에서는 3.12.10 실행과 3.10 문법 파싱까지 확인했습니다.
+3. 별도 모의 자격증명 및 `env == "mock"`으로 `mockapi.kiwoom.com`의 취소 후 이력 잔량, 체결 조회 지연·날짜 범위 및 보유를 대조해 주시겠습니까? Hanam PC에는 확인된 모의 자격증명이 없었습니다.

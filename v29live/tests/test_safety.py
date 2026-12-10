@@ -68,13 +68,15 @@ class Orders(Base):
         self.assertEqual(fake.hold.get("475050", 0), r.traders["475050"].e.shares)
         self.assertEqual(r.halts(), {})
 
-    def test_timeout_before_accept_becomes_not_found(self):
+    def test_timeout_before_accept_halts_symbol(self):
         r, fake, clock = self.runner()
         fake.timeout_before_accept = 1
         r.start()
         H.run_days(r, clock, self.days[:1])
         states = [s for (s,) in r.store.con.execute("select state from orders order by id")]
-        self.assertIn("NOT_FOUND", states)
+        self.assertEqual(states, ["HALT"])
+        self.assertIn("475050", r.halts())
+        self.assertEqual(len(fake.sent_orders()), 1)
         self.assertEqual(fake.hold.get("475050", 0), r.traders["475050"].e.shares)
 
     def test_reject_is_not_retried(self):

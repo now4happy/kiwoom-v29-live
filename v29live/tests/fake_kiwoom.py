@@ -31,6 +31,11 @@ class FakeKiwoom:
         self.seq = 1000
         self.timeout_after_accept = 0
         self.timeout_before_accept = 0
+        self.hide_open_orders = False
+        self.hide_order_history = False
+        self.delay_fills = False
+        self.timeout_before_cancel = False
+        self.omit_sellable_quantity = False
         self.reject_next = 0
         self.token_error_once = False
         self.tokens = 0
@@ -112,9 +117,14 @@ class FakeKiwoom:
             if q:
                 locked = sum(o["remain"] for o in self.orders.values() if o["code"] == c and o["side"] == "S")
                 rows.append(dict(stk_cd="A" + c, rmnd_qty=str(q), trde_able_qty=str(q - locked)))
+        if self.omit_sellable_quantity:
+            for row in rows:
+                del row["trde_able_qty"]
         return self.ok(acnt_evlt_remn_indv_tot=rows)
 
     def api_ka10075(self, body):
+        if self.hide_open_orders:
+            return self.ok(oso=[])
         rows = [dict(ord_no=o["ord_no"], stk_cd=o["code"], io_tp_nm="+매수" if o["side"] == "B" else "-매도",
                      ord_qty=str(o["qty"]), oso_qty=str(o["remain"]), ord_pric=str(o["price"]))
                 for o in self.orders.values() if o["remain"] > 0]
@@ -122,10 +132,14 @@ class FakeKiwoom:
         return self.ok(oso=rows)
 
     def api_ka10076(self, body):
+        if self.delay_fills:
+            return self.ok(cntr=[])
         return self.ok(cntr=[dict(ord_no=r[0], stk_cd=r[1], cntr_qty=str(r[2]), cntr_pric=str(r[3]))
                              for r in self.fill_rows])
 
     def api_kt00007(self, body):
+        if self.hide_order_history:
+            return self.ok(acnt_ord_cntr_prps_dtl=[])
         rows = []
         for o in self.orders.values():
             if o.get("kind") == "cancel":
@@ -170,6 +184,8 @@ class FakeKiwoom:
         return self._order("S", body)
 
     def api_kt10003(self, body):
+        if self.timeout_before_cancel:
+            raise TimeoutError("cancel response unavailable")
         o = self.orders.get(body["orig_ord_no"])
         if not o:
             return {"return_code": 1, "return_msg": "원주문 없음"}, {}

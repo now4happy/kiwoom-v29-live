@@ -407,15 +407,15 @@ class Runner:
             self.next_poll[code] = nxt.timestamp()
         return n
 
-    def close_day(self, day):
+    def close_day(self, day, only_code=None):
         for code, t in self.traders.items():
-            if not t.day_open:
+            if not t.day_open or (only_code is not None and code != only_code):
                 continue
             if t.e.pending:
                 oid = self.link(code)
                 if self.broker and oid is not None:
                     try:
-                        res = self.broker.settle(oid)
+                        res = self.broker.settle(oid, t.e.shares)
                     except KiwoomError as e:
                         self.log("warning", "%s 장 마감 주문 정리 조회 실패: %s" % (code, e), code)
                         continue
@@ -452,7 +452,9 @@ class Runner:
             if not done:
                 return 0
             if t.day_open:
-                self.close_day(t.e.day)
+                self.close_day(t.e.day, only_code=code)
+                if t.day_open:
+                    return 0
             t.begin_day(today, self.session(today))
         new = [(b, end) for b, end in done if t.last_m is None or b[0] > t.last_m]
         k = 0
@@ -478,7 +480,7 @@ class Runner:
                         len(e.stack)), code, notify=True)
             else:
                 oid = self.link(code)
-                res = self.broker.settle(oid) if oid is not None else (DONE, 0, 0.0)   # 연결 없음 = 보내지 않은 주문
+                res = self.broker.settle(oid, t.e.shares) if oid is not None else (DONE, 0, 0.0)   # 연결 없음 = 보내지 않은 주문
                 if res[0] == DONE:
                     self._apply(code, m, res[1], res[2])
                     self.save(code, None)
@@ -531,8 +533,9 @@ class Runner:
             self.store.put(key, ref)
         price = {c: (t.last if t.last is not None else None) for c, t in self.traders.items()}
         price[code] = bar[4]
-        eq = sum(self.traders[c].e.equity(price[c]) for c in ref if price.get(c) is not None)
-        loss = sum(ref.values()) - eq
+        marked = {c: px for c, px in price.items() if px is not None and c in ref
+                  and self.traders[c].e.day == day}
+        loss = sum(ref[c] - self.traders[c].e.equity(px) for c, px in marked.items())
         r = self.cfg["risk"]
         lims = []
         if r.get("daily_loss_limit_krw") is not None:
