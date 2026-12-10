@@ -254,3 +254,20 @@ OK (skipped=1)
 ```
 
 `detect-secrets` 1.5.0 scanned all 29 tracked files. Its sole alert was a SHA-256 fixture checksum in `v29live/tests/test_engine_repro.py`.
+
+## 7. 실전 API 읽기 전용 검증
+
+**실전 주문 없음, 읽기 전용 조회만 수행**
+
+2026-12-10 KST 장 종료 후 실전 REST API를 확인했다. 전송 단계에서 토큰 발급과 아래 조회 API만 허용하고 두 번째 토큰 발급 요청을 차단하도록 설정했다. 실제 전송은 토큰 발급 1회와 조회 7회(분봉 2회 및 나머지 5종 각 1회)였다. 주문·취소·토큰 폐기 호출은 각각 0회였다.
+
+1. **토큰 (`au10001`)**. `expires_dt`는 14자리 숫자 문자열 `YYYYMMDDHHMMSS`였다. `20261211151658`을 `timezone(timedelta(hours=9))`로 해석한 만료 시각은 2026-12-11 15:16:58 KST였다. 수신 시각 2026-12-10 18:58:50 KST 기준 남은 시간은 **20시간 18분 8초(73,088초)**였다. `token_dt` 키가 없어 서버 발급 시각부터의 총 수명과 실제 만료 시점의 동작은 확인하지 못했다. 동일 토큰으로 이후 조회가 모두 성공했다.
+2. **보유 (`kt00018`)**. `acnt_evlt_remn_indv_tot` 27행에 `475050`은 없었고, `022100`, `005490`, `0148J0`은 있었다. 27행 모두 `trde_able_qty`가 존재했고 빈 문자열은 0건이었다. `trde_able_qty`와 `rmnd_qty`는 각각 부호 없이 왼쪽을 0으로 채운 15자리 숫자 문자열이었다. 클라이언트는 각 필드를 독립적으로 정수 파싱했고 27종목 모두 매매가능수량을 반환했다.
+3. **미체결 (`ka10075`)**. 최상위 키는 `return_code`(정수 0), `return_msg`(문자열), `oso`(빈 배열)였다. 실제 행 타입과 패딩은 행이 없어 관측하지 못했다. 공식 명세의 `oso` 행은 식별 필드 `acnt_no`, `ord_no`, `mang_empno`, `stk_cd`, `stk_nm`, `orig_ord_no`, `cntr_no`, 상태·거래 필드 `tsk_tp`, `ord_stt`, `io_tp_nm`, `trde_tp`, `tm`, `ind_invsr`, `stex_tp`, `stex_tp_txt`, `sor_yn`, 수량·가격·금액 필드 `ord_qty`, `ord_pric`, `oso_qty`, `cntr_tot_amt`, `cntr_pric`, `cntr_qty`, `cur_prc`, `sel_bid`, `buy_bid`, `unit_cntr_pric`, `unit_cntr_qty`, `tdy_trde_cmsn`, `tdy_trde_tax`, `stop_pric`를 열거한다. 명세상 주문번호는 7자리 숫자이고 주문 시각은 `HHmmss`이며, 클라이언트는 주문번호와 원주문번호를 문자열로 보존한다. [키움 미체결 응답 명세](https://openapi.kiwoom.com/m/guide/apiguide/08/ka10075)
+4. **주문이력 (`kt00007`)**. 최상위 `return_code`(정수 0), `return_msg`(문자열), `acnt_ord_cntr_prps_dtl`(배열)에 당일 기존 주문 1행(`022100` 현금매도·시장가)이 있었다. `005490`, `0148J0`의 당일 이력은 이 응답에 없었다. `ord_no`는 왼쪽을 0으로 채운 7자리 숫자 문자열(마스킹 `0******`)이었다. `ord_qty`, `cntr_qty`, `cntr_uv`, `ord_remnq`, `ord_uv`는 부호 없는 10자리 숫자 문자열로 왼쪽을 0으로 채웠다. 파싱 결과 체결수량·체결단가는 양수였고, 잔량과 시장가 주문단가는 0이었다. 원주문 필드는 `ori_ord`였고 값은 7자리 전체 0이었다. 클라이언트는 `ori_ord`를 읽고 브로커는 전체 0을 원주문 없음으로 해석한다. 관측된 필드 매핑은 기존 코드와 일치했다.
+5. **체결 (`ka10076`)**. 최상위 `return_code`(정수 0), `return_msg`(문자열), `cntr`(배열)에 `022100` 기존 체결 1행이 있었다. 행 필드는 모두 문자열이었다. `ord_no`는 왼쪽을 0으로 채운 7자리 숫자 문자열(`0******`)이고, `orig_ord_no`는 7자리 전체 0이었다. `cntr_qty`는 2자리, `cntr_pric`는 5자리였고 둘 다 부호와 왼쪽 패딩이 없었다. `cntr_uv` 키는 없었다. 클라이언트는 `cntr_qty`와 `cntr_pric`를 양수로 파싱했다. 나머지 행 필드는 `stk_cd`, `stk_nm`, `ord_qty`, `ord_pric`, `ord_stt`, `ord_tm`, `oso_qty`, `io_tp_nm`, `trde_tp`, `stex_tp`, `stex_tp_txt`, `sor_yn`, `stop_pric`, `tdy_trde_cmsn`, `tdy_trde_tax`였다.
+6. **1분봉 (`ka10080`)**. `475050`의 첫 페이지에서 900개 봉을 파싱했고 그중 당일 334개를 확인했다. `cntr_tm`은 14자리 KST 문자열 `YYYYMMDDHHMMSS`였다. 당일 첫 봉 `20261210090000`으로 `bar_label="start"`가 확인됐다. 08:00–08:50은 0개였고 15:30 초과–20:00에는 마지막 봉 `20261210153500` 1개만 있었다. 이 표본에는 NXT 연장 세션에 걸친 봉이 없었고, 15:35 봉의 거래소는 응답으로 확인할 수 없었다. 이 결과는 해당 종목과 조회일에 한정된다.
+7. **주문가능 현금 (`kt00001`, `qry_tp="3"`)**. `100stk_ord_alow_amt`는 원 단위의 부호 없는 15자리 숫자 문자열로 왼쪽이 0으로 채워졌다. 응답 값이 비어 있지 않았고 `orderable_cash()`는 양수로 파싱했다. 현금 조회 및 파싱 조건을 충족했다. 개별 주문의 필요 금액이나 주문 접수 가능 여부는 시험하지 않았다.
+8. **실전 시세를 이용한 `dryrun`**. `mode="dryrun"`, `quote_env="real"`, `475050`, 시드 1,000,000원으로 `Runner.start()`와 `Runner.tick()`을 한 차례씩 실행했다. 장 종료 후 조회했으므로 러너 시계에 같은 날 15:39:30 KST를 주입해 장중 폴링 경로를 실행했다. 동일 토큰으로 분봉을 다시 받아 자동 표기를 `start`로 판정했고, 엔진 세션 필터를 통과한 333개 봉에서 판단 7회와 무신호 326회를 기록했다. 로그에는 모의 체결 3건이 남았다. 처리 오류 0건, 주문 원장 0행, 주문 전송 0회였다. 데이터베이스·락·로그는 임시 디렉터리에서 사용했다.
+
+관측한 실전 응답에서 파싱 수정이 필요한 필드 불일치는 발견되지 않았다. 오프라인 검증은 Windows Python 3.12에서 `py -3.12 -X utf8 -m unittest discover -s v29live/tests -t .`로 실행했다. 총 71개 중 70개 통과, 원본 시세·체결 파일이 필요한 테스트 1개 건너뜀.
