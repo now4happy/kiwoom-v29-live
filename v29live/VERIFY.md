@@ -457,3 +457,59 @@ python -X utf8 -m pytest -q                                  # 94 passed, 1 skip
   - Python 3.10 AST (`ast.parse(..., feature_version=(3, 10))`): **25개 `.py` 파일 전부 통과 (`AST_3_10_OK:25`)**
   - `engine_v29.py` SHA-256 `B8397FECC0952AC7BE36E3CCA4ADFFE98AC489D06C7F5A56BEF02D341A4AD6B3` 무변경, 비밀값·개인 경로 검출 0건, 실전·모의 주문 0건.
 
+## 독립 감시 보완 검증 (2026-12-12, item 69)
+
+범위: item 69 구현 커밋(`eac5928c94b6d70aa0fa6f6b69b1dc67646893aa`, 원점 `ce6d323407917f4a13b6454ee3b14b67f02c401f` 대비 변경)의 진짜 독립 감시(스레드·종목별 잠금·알림/시세/텔레그램 분리), 외부 생존 감시(`watchdog.py`), 대체 알림 실제 전달 확인 및 빈 기본값 동작, 장애 주입 실측 시간 검증.
+- **실전 주문 0건 · 모의 서버 주문 0건**: 모든 시험은 `FakeKiwoom`, 임시 SQLite, 루프백 HTTP(`127.0.0.1`)/인메모리 전송 스텁으로만 수행했으며 실전/모의 키움 서버·텔레그램 실서버 네트워크 호출 및 서버 적용은 0회입니다.
+- **구현 코드 무변경**: `v29live/` 운영 코드는 수정하지 않고 `v29live/tests/test_independent_monitoring.py`(14건) 및 `v29live/VERIFY.md`만 추가·갱신했습니다.
+
+### 1. 진짜 독립 감시 및 잠금 경합 검증 (`TestTrueIndependentWatcher`)
+
+| 검증 항목 | 시험 메서드 | 확인 결과 |
+|---|---|---|
+| 시세(`ka10080`) hang 중 감시·취소·HALT·알림 | `test_quote_hang_does_not_block_watcher_cancel_halt_or_alert` | `minute_bars`가 블로킹된 채로도 `v29-watcher`가 `ka10075` 감시(0.205s)·`kt10003` 취소(1.011s)·HALT(2.030s)를 완료하고 `v29-alerts`가 텔레그램 알림(2.021s) 전달. 시세 해제 전 완료 |
+| 텔레그램 `sendMessage`·`getUpdates` 동시 hang | `test_telegram_send_and_poll_hang_do_not_block_watcher` | `getUpdates`와 `sendMessage`가 모두 멈춘 상태에서 감시(0.205s)·취소(1.012s)·HALT(2.035s) 및 SQLite 아웃박스 적재가 블로킹 없이 완료, 해제 직후(2.036s) 알림 플러시 |
+| 알림 재전송·타 종목 조회 동시 블로킹 분리 | `test_shared_lock_contention_and_alert_retry_query_decoupling` | `v29-alerts`가 HTTP 500 재시도/`send_gate`로 `_deliver_lock`을 점유하고 `475050`의 `ka10075`가 블로킹되어 `symbol_lock(475050)`을 점유한 상태에서도 `069500` 감시·취소·정산(`DONE`)이 1.020s 만에 완료 |
+| 동시 경합 스트레스(교착 없음) | `test_concurrent_tick_prepare_send_alert_flush_stress_no_deadlock` | `watcher.poll_once`·`alerts.flush`·`tick_quotes(nonblocking_multi=True)`·`heartbeat_payload` 동시 반복 실행 시 예외·교착 0건, 중복 주문·취소 0건 |
+
+### 2. 외부 생존 감시(`watchdog.py`)와 대체 알림·빈 기본값 검증 (`TestExternalWatchdogAndFallback`)
+
+| 검증 항목 | 시험 메서드 | 확인 결과 |
+|---|---|---|
+| 프로세스 중단(`SIGKILL`) 및 정상 종료 구분 | `test_watchdog_detects_real_subprocess_crash_and_clean_shutdown` | 실제 자식 프로세스 `SingleInstance` 잠금·미정리 주문 보유 중 `SIGKILL` 시 `PROCESS_DOWN` 감지 및 `--watchdog-once` 종료 코드 `1` 반환. 정상 종료(`clean_shutdown=True`, 미정리 0건) 시 `RECOVERED:PROCESS_DOWN` 발행 및 종료 코드 `0` |
+| heartbeat 정지·손상, SQLite DB 잠금, 감시 스레드 정지, 키움·텔레그램 장애 | `test_watchdog_detects_hang_db_lock_watcher_hang_kiwoom_and_telegram_outage` | heartbeat 지연/손상 및 SQLite `EXCLUSIVE` 잠금(`database is locked`) 시 `PROCESS_HANG`, `oldest_in_flight_s` 초과·기한 초과 미정리 주문 시 `WATCHER_HANG`, `query_fail_count`/`quote_loop.errors` 지속 시 `KIWOOM_OUTAGE`, `quote_loop.epoch` 정지 시 `QUOTE_LOOP_HANG`, `alert_stats` 연속 실패/에스컬레이션 시 `TELEGRAM_OUTAGE` 감지 및 텔레그램 우회 웹훅 직접 라우팅·쿨다운·`.watchdog.json` 상태 영속화 확인 |
+| 대체 알림 실제 전달 확인 vs 단순 파일 로그 구분 | `test_fallback_delivery_verification_vs_log_only_and_failures` | ① 루프백 웹훅 HTTP 200 `{"ok":true}` → `SENT`, `ext_delivered=True`, `fallback_sent_at` 기록, `status_line()` `대체 전달됨`, ② 웹훅 `{"ok":false}` / HTTP 500 → `ERROR:webhook:...`, `ext_delivered=False`, `fallback_sent_at=None`, `대체 전달 실패`, ③ `alert_fallback_log_path`만 설정(웹훅 없음) → 파일 기록 후에도 `LOGGED_ONLY`, `ext_delivered=False`, `fallback_sent_at=None`, `로그만 기록됨, 외부 미전달`(Watchdog도 `channel="logged_only"`, `delivered=False`), ④ 웹훅 성공 + 로그 파일 오류 → `PARTIAL:...`, `ext_delivered=True` |
+| 대체 웹훅·파일 빈 기본값 동작 및 경고 | `test_empty_fallback_defaults_warnings_and_no_channel_behavior` | `DEFAULTS`와 `config.example.json`의 `alert_fallback_webhook=""`, `alert_fallback_log_path=""` 확인. `C.alert_warnings()` 경고 3종(웹훅 빈 값·파일 빈 값·외부 채널 부재)이 `Runner.start()` 이벤트·`system_info()`·`Watchdog.detect()["fallback_warnings"]`에 노출됨. TG 비활성+빈 대체 기본값에서 `NO_CHANNEL` / `UNCONFIGURED`(`delivered=False`, `대체 경로 미설정`) 처리 및 잘못된 웹훅 URL/경로 충돌 설정 거부(`ConfigError`) 확인 |
+
+### 3. 장애 주입 시나리오별 실측 시간 및 불변식 (`TestFaultInjectionTimingsAndInvariants`)
+
+공통 테스트 설정(실시간 벽시계 `RealDeltaClock`, `watch_interval_s=0.15s`, `order_cancel_after_s=1.0s`, `cancel_wait_timeout_s=1.0~2.0s`, `bar_settle_s=0s`):
+
+| 장애 주입 시나리오 | 감시(최초 `ka10075` 등) | 취소(`kt10003`) | HALT / 정산 완료 | 알림 전달(TG/웹훅) | 중복 주문 | 중복 취소 |
+|---|---|---|---|---|---|---|
+| 시세 조회(`ka10080`) 오래 멈춤 | 0.205s | 1.011s | HALT 2.030s | TG 2.021s | 0건 | 0건 |
+| 주문 조회(`ka10075`) 오래 멈춤 + Watchdog 감지 | Watchdog `WATCHER_HANG` 0.738s | — (조회 오류 전환) | HALT 2.021s | TG 2.022s | 0건 | 0건 |
+| 텔레그램(`sendMessage`+`getUpdates`) 오래 멈춤 | 0.205s | 1.012s | HALT 2.035s | 해제 직후 TG 2.036s | 0건 | 0건 |
+| 복합 4중 동시 멈춤(시세+TG수신+TG송신+`475050` 조회) 중 정상 종목(`069500`) | 0.208s | 1.013s | HALT 2.032s | 웹훅 2.046s | 0건 | 0건 |
+| 다종목 동시 지연(`475050` 시세 hang · `069500` 조회 hang · `122630` 정상) | — | `475050` 1.014s / `122630` 1.005s | `475050`·`122630` 2.029s (`069500` 해제 후 2.050s) | TG(`475050`·`122630`) 2.029s | 0건 | 0건 |
+| 장애 중 프로세스 중단 후 재시작(상태·기한 복원 + TG 복구 플러시) | 재시작 전 취소(1회) | 재취소 0회 | 재시작 후 HALT 1.545s | 재시작 후 플러시 1.537s | 0건 | 0건 |
+| 부분체결·취소 경합 ① 부분체결 후 잔량 취소 | 0.204s | 1.011s | `DONE` 1.022s (3주 반영) | TG 1.014s | 0건 | 0건 |
+| 부분체결·취소 경합 ② 취소 전 완전체결(`check_accepted_before_cancel`) | 0.204s | 0회(취소 불필요) | `DONE` 0.207s (전량 반영) | TG 0.206s | 0건 | 0건 |
+| 부분체결·취소 경합 ③ 취소 직전 완전체결 경합 | 0.205s | 1.011s (`취소할 잔량 없음`) | `DONE` 1.023s (전량 반영) | TG 1.015s | 0건 | 0건 |
+| 부분체결·취소 경합 ④ 부분체결 + 보유 불일치 | 0.204s | 1.011s | HALT 2.034s (원장 0주 유지) | TG 2.021s | 0건 | 0건 |
+
+### 4. 실행 명령 및 전체 결과 (Python 3.10.12)
+
+```bash
+python3 -X utf8 -m unittest v29live.tests.test_independent_monitoring -v
+# Ran 14 tests in 24.315s ... OK
+
+python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
+# Ran 126 tests in 110.584s ... OK (skipped=1)
+```
+
+- 건너뛴 1건: `V29_REPRO_CSV` 환경변수 미설정 시 기본 스킵되는 `RealDataRepro.test_475050_fills_byte_identical`.
+- Python 3.10 AST (`ast.parse(..., feature_version=(3, 10))`): **`v29live/` 전체 27개 `.py` 파일 통과 (`AST_3_10_OK: 27`)**.
+- `engine_v29.py` SHA-256 `B8397FECC0952AC7BE36E3CCA4ADFFE98AC489D06C7F5A56BEF02D341A4AD6B3` 무변경, 실전·모의 주문 0건.
+
+
