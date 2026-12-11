@@ -67,6 +67,7 @@ v29live/
 | `risk.max_consecutive_errors` | API 오류 연속 횟수 → 새 주문 멈춤 | 5 |
 | `risk.min_cash_reserve_krw` | 매수 후 남길 예수금(매직스플릿 몫 보호용) | 0 |
 | `risk.unknown_order_grace_bars` / `cancel_wait_bars` | 응답 불명 주문 조회 횟수 / 취소 확인 대기 봉 수 | 3 / 3 |
+| `account_no` | 응답 불명 주문의 계좌 대조에 사용하는 선택 설정. 실제 값은 로컬 설정에만 입력 | 빈 값 |
 | `exclude_symbols` | 다른 프로그램(매직스플릿)이 다루는 종목. 여기 있는 종목은 시작 거부 | [] |
 | `telegram.token_file`, `chat_id`, `allowed_user_ids` | **비워 둠.** 전용 봇 토큰 파일, 방, 허용 사용자 id | 비움 |
 | `symbols[]` | `code`, `name`, `seed`(원), `core_ratio`(기본 0.19), `market`(KOSPI/KOSDAQ), `etf`(true/false 필수), `enabled` | 475050 · 1,000,000 · 0.19 · KOSPI · true |
@@ -107,7 +108,7 @@ v29live/
 | 미체결 확인 | 같은 종목 미체결이 있으면 안 보냄. 이 프로그램 것이 아닌 미체결이면 종목 중지 | `broker.py:62-68` |
 | 주문가능수량 초과 금지 | 매도: kt00018 `trde_able_qty` 와 DB 수량 이하. 누락·빈 값·형식 오류면 매도 차단. 매수: 수량×가격×(1+0.07%) + 보존금 ≤ `100stk_ord_alow_amt` | `broker.py:69-83` |
 | 재시도 제한 + 알림 | 조회는 `query_retries`(3)회까지, 토큰 오류 재발급 1회. **주문·취소는 재시도 없음**. 연속 오류 5회면 새 주문 멈춤. error 로그는 텔레그램(같은 내용 10분 1회) | `kiwoom_client.py:135-156, 232-249`, `runner.py` tick |
-| 응답 불명(타임아웃) | `OrderUnknown` → 재전송 안 함. 다음 봉부터 미체결·주문내역에서 같은 종목·방향·수량·가격의 모르는 주문번호를 찾음: 1건이면 채택, 여러 건이면 중지, 후보 부재 또는 조회 실패가 조회 한도를 소진하면 SQLite에 미정리 HALT를 기록 | `broker.py:85-135` |
+| 응답 불명(타임아웃) | `OrderUnknown` → 재전송 안 함. 다음 봉부터 미체결·주문내역에서 종목·방향·수량·가격·제출 시간·계좌·거래소로 대조. 주문이력에서 확인된 단일 후보만 연결하며 충돌은 HALT로 유지 | `broker.py:85-135` |
 | 부분 체결 | 체결 수량·평균가 그대로 기록. 매도 부분 체결은 주문 층 순서(1층 먼저)로 배분, 남은 층은 줄어든 수량으로 유지 | `trader.py:109-153` |
 | 일일 손실 한도 | 오늘 첫 봉 시가 기준 자산 대비 손실(평가 포함)이 한도를 넘으면 그날 새 주문 중단 + 알림. 주문 정리·체결 확인은 계속 | `runner.py` check_daily_loss |
 | 상태 DB | 엔진 상태(층·자금·HA·VWAP·게이트·래칫 슬롯)를 봉마다 저장, 주문 기록장, 이벤트, 설정 기록 | `store.py` |
@@ -120,7 +121,7 @@ v29live/
 ### 토큰 재발급이 매직스플릿과 서로 영향을 주는지 (확인 가능한 범위)
 - 이 프로그램은 **au10002(토큰 폐기)를 부르지 않습니다.** 그래서 폐기로 매직스플릿 토큰을 지우는 일은 없습니다(시험 `test_browser_ua_on_every_call_and_token_reuse` 가 au10002 미호출 확인).
 - 이 작업 폴더의 매직스플릿 코드(`kiwoom.py`, `bot_office/kiwoom_minute_probe.py`)도 au10002 를 부르지 않고, 실행마다 au10001 로 새 토큰을 받습니다(`expires_dt` 를 쓰지 않음).
-- **같은 앱키로 새 토큰을 발급하면 이전 토큰이 무효가 되는지는 미확인**입니다(실전 호출 금지). 무효가 된다면 두 프로그램이 번갈아 재발급하며 서로의 호출을 한 번씩 실패시킬 수 있습니다. 대비: 이 프로그램은 토큰 오류(return_code 8005/8001/8003 또는 메시지에 '토큰')를 받으면 **조회만** 1회 재발급·재시도하고, 주문은 재시도하지 않습니다(거부로 기록, 다음 판정에서 새로 결정). 매직스플릿 쪽 영향은 그쪽 코드가 오류 처리합니다.
+- **같은 앱키로 새 토큰을 발급하면 이전 토큰이 무효가 되는지는 미확인**입니다(실전 호출 금지). 무효가 된다면 두 프로그램이 번갈아 재발급하며 서로의 호출을 한 번씩 실패시킬 수 있습니다. 대비: 이 프로그램은 토큰 오류(return_code 8005/8001/8003 또는 메시지에 '토큰')를 받으면 **조회만** 1회 재발급·재시도하고, 주문은 재시도하지 않습니다. 확인된 사전 인증 거부만 거부로 기록하고 불명확한 결과는 조회로 확인합니다. 매직스플릿 쪽 영향은 그쪽 코드가 오류 처리합니다.
 - 키움 호출 한도도 같은 앱키로 공유될 수 있습니다(미확인). 이 프로그램은 1종목당 분당 약 1회(분봉), 주문이 있으면 +5~7회 호출입니다.
 - 같은 계좌의 **예수금도 공유**합니다. 엔진의 시드는 가상 장부라 키움 예수금을 따로 떼어 두지 않습니다. 매수 전 `100stk_ord_alow_amt` 를 확인하고 `min_cash_reserve_krw` 만큼 남길 수 있습니다.
 
@@ -204,7 +205,7 @@ F 잠금 켬/끔 (같은 475050 데이터, 시드 60,000,000, 2024-01-30~2026-11
 - **키움 실서버 미검증**: 필드명·경로(ka10080 `stk_min_pole_chart_qry`, kt00018 `trde_able_qty`, ka10075 `oso_qty`, kt00007 `cntr_uv`/`ord_remnq`/`ori_ord`, kt10003 `orig_ord_no`/`cncl_qty`, 토큰 오류 코드)는 키움 문서 기준이며 모의 서버로도 확인하지 않았습니다. 처음엔 `mode=mock` 으로 모의 서버에서 확인해야 합니다.
 - **분봉 시각 표기**(봉 시작인지 끝인지) 미확인 → `bar_label=auto` 가 첫 봉 시각으로 판정·저장, 설정으로 고정 가능.
 - 키움 ka10080 이 KRX 단독 시세인지 통합(KRX+NXT)인지 미확인. 백테스트 데이터(토스)는 2025-03-04 이후 통합 시세입니다.
-- 체결 규칙: 백테스트는 '다음 봉 시가가 지정가 이내일 때만 체결'(open). 실전은 60초 동안 지정가에 닿으면 체결되므로 체결이 더 많을 수 있고(백테스트 민감도의 reach 쪽), 결과가 백테스트와 다를 수 있습니다.
+- 체결 규칙: 백테스트는 '다음 봉 시가가 지정가 이내일 때만 체결'(open). 실전은 60초 지정가 주문이므로 봉 안에서 지정가에 도달했을 때 체결 기회가 생깁니다. 체결 빈도는 `open`보다 높을 수 있으며 백테스트의 `reach` 민감도에 가까워질 수 있습니다.
 - 장 마감 단일가(15:20~15:30) 동안 낸 주문의 취소 시점, VI·상하한가는 따로 다루지 않았습니다.
 - 일일 손실 한도는 평가손실을 포함합니다. 이 전략은 하락 때 추매하므로, 한도가 낮으면 백테스트와 달리 그날 추매를 멈춥니다(기본 시드의 5%).
 - 서버(Python 3.10) 실행 미확인. 로컬은 Python 3.12.10, 3.10 문법은 `ast.parse(feature_version=(3,10))` 로만 확인. 외부 패키지 없음.
@@ -284,3 +285,10 @@ python3 -X utf8 -m v29live --config … --clear-halt 475050   # 점검 뒤 종�
 ## 14. GCP Round 2 token expiry follow-up
 
 Muse confirmed the engine source hash against the local extract. The UTC GCP run on Python 3.10.12 exposed a token refresh failure. The client now converts Kiwoom's KST expiry to epoch seconds using an explicit UTC+09:00 offset. The UTC regression check exercises the ten-minute refresh boundary with the fake server. See [VERIFY.md](VERIFY.md#6-round-2-gcp-confirmation-and-kst-token-expiry) for local results and the pending GCP re-test.
+
+
+## Round 3 주문 복구와 체결 모델
+
+- SQLite는 주문 요청 직전 KST 제출 시각을 기록하고 동일 원장 행의 재전송을 차단합니다. `ka10075.tm`과 `kt00007.ord_tm`을 제출 시각의 -1초~+10초 범위에서 대조합니다. 앞의 1초는 초 단위 시계 차이를 허용합니다. 해당 종목·방향·가격·수량과 원주문 여부를 확인하고, 조회 행에 값이 있으면 설정된 `account_no` 및 주문 거래소 KRX와 대조합니다. 동일 주문번호의 조회 행이 서로 모순되거나 다른 채널 또는 복수 주문이 겹치면 연결과 취소 없이 HALT로 유지합니다. 제출 시각이 없는 이전 원장의 미확인 주문도 HALT 대상으로 남깁니다. 동일 계좌·종목에서 다른 REST 클라이언트가 동일 조건으로 제출할 경우 채널만으로는 앱을 식별할 수 없으므로 관리 종목을 공유하지 않는 운영 조건은 계속 적용됩니다. [키움 REST API 명세와 오류코드](https://github.com/Kiwoom-Securities/Kiwoom-REST-API/blob/main/kiwoom/_data/kiwoom_api_spec.json)
+- HTTP 400/401/403/404/422에서는 주문번호가 없고 키움 JSON의 사전 라우팅·입력 검증·인증 거부 코드가 확인될 때만 `REJECTED`로 처리합니다. 알 수 없는 코드, 일반 오류 응답, 비정상 JSON, 상충하는 주문번호, 408/409/429 및 기타 상태는 `OrderUnknown`입니다. 타임아웃·충돌·유량 제한 응답은 주문 원장에서 접수를 배제할 증거가 부족하며 자동 재발급·재전송을 수행하지 않습니다. 2xx에서도 유효한 주문번호와 성공 코드 또는 명시된 사전 거부 코드가 필요합니다. [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html), [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585.html), [키움 REST API 명세와 오류코드](https://github.com/Kiwoom-Securities/Kiwoom-REST-API/blob/main/kiwoom/_data/kiwoom_api_spec.json)
+- ACE KPOP(475050) 백테스트에서 거래량 제약을 적용하자 성과가 크게 달라졌습니다. 이는 거래량과 체결 가정에 대한 백테스트 모델의 한계이며 실전 프로그램 검증과 별개입니다. 실전 프로그램의 60초 지정가 주문에는 봉의 시가 이후에도 체결 기회가 있으므로, 실제 체결은 `open` 규칙보다 많을 수 있고 `reach` 민감도에 가까워질 수 있습니다. 거래량과 호가 대기 순서에 따라 실제 체결률은 달라집니다.

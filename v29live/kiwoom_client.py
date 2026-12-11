@@ -10,6 +10,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
@@ -33,6 +34,46 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHT
               "Chrome/120.0 Safari/537.36")
 MAX_PAGES = 50
 TOKEN_ERRORS = ("8005", "8001", "8003")      # 토큰 무효/만료로 알려진 코드(미확인), 메시지에 '토큰'도 확인
+
+
+# Kiwoom's published routing, input validation and authorization errors.
+PRE_SUBMIT_CODES = frozenset({
+    1501, 1504, 1505, 1511, 1512, 1513, 1514, 1515, 1516, 1517,
+    1901, 1902, 1903, 8001, 8002, 8005, 8010, 8030, 8031, 8040, 8050, 8103, 8104, 8200,
+})
+PRE_SUBMIT_HTTP = frozenset({400, 401, 403, 404, 422})
+
+
+def order_return_code(data):
+    value = str(data.get("return_code", "")).strip()
+    return int(value) if re.fullmatch(r"[0-9]{1,8}", value) else None
+
+
+def pre_submit_code(data):
+    if not isinstance(data, dict) or str(data.get("ord_no") or "").strip():
+        return None
+    code = order_return_code(data)
+    if code in PRE_SUBMIT_CODES:
+        return code
+    if code in (1, 2, 3):
+        message = str(data.get("return_msg") or "")
+        specific = re.search(r"\[([0-9]{4}):", message)
+        if specific and int(specific.group(1)) in PRE_SUBMIT_CODES:
+            return int(specific.group(1))
+    return None
+
+
+def order_identity(row):
+    exchanges = []
+    for field in ("stex_tp", "stex_tp_txt", "dmst_stex_tp"):
+        raw = row.get(field)
+        value = "" if raw is None else str(raw).strip().upper()
+        if value:
+            exchanges.append({"1": "KRX", "2": "NXT", "0": "SOR", "통합": "SOR"}.get(value, value))
+    return dict(order_time=str(row.get("ord_tm") or row.get("tm") or "").strip(),
+                account=str(row.get("acnt_no") or "").strip().replace("-", ""),
+                exchanges=tuple(exchanges),
+                channel=str(row.get("comm_ord_tp") or "").strip().upper())
 
 
 class KiwoomError(Exception):
@@ -221,7 +262,7 @@ class Client:
         rows = self.query_all("ka10075", {"all_stk_tp": "0", "trde_tp": "0", "stk_cd": "", "stex_tp": "0"}, "oso")
         return [dict(ord_no=str(r.get("ord_no", "")).strip(), code=code6(r.get("stk_cd")), side=side_of(r),
                      qty=int(num(r.get("ord_qty"))), remain=int(num(r.get("oso_qty"))),
-                     price=num(r.get("ord_pric")), orig=str(r.get("orig_ord_no") or "").strip(), raw=r) for r in rows]
+                     price=num(r.get("ord_pric")), orig=str(r.get("orig_ord_no") or "").strip(), raw=r, **order_identity(r)) for r in rows]
 
     def order_history(self, ymd):
         rows = self.query_all("kt00007", {"ord_dt": ymd, "qry_tp": "1", "stk_bond_tp": "0", "sell_tp": "0",
@@ -230,7 +271,7 @@ class Client:
         return [dict(ord_no=str(r.get("ord_no", "")).strip(), code=code6(r.get("stk_cd")), side=side_of(r),
                      qty=int(num(r.get("ord_qty"))), filled=share_count(r.get("cntr_qty")),
                      avg_px=num(r.get("cntr_uv")), remain=share_count(r.get("ord_remnq")),
-                     price=num(r.get("ord_uv")), orig=str(r.get("ori_ord") or "").strip(), raw=r) for r in rows]
+                     price=num(r.get("ord_uv")), orig=str(r.get("ori_ord") or "").strip(), raw=r, **order_identity(r)) for r in rows]
 
     def fills(self):
         rows = self.query_all("ka10076", {"stk_cd": "", "qry_tp": "0", "sell_tp": "0", "ord_no": "",
@@ -245,19 +286,28 @@ class Client:
         try:
             data, _ = self._send(APIS[api_id], body, headers)
         except urllib.error.HTTPError as e:
-            if 400 <= e.code < 500 and e.code != 408:
-                raise OrderRejected("%s HTTP %s" % (api_id, e.code)) from None
+            code = None
+            try:
+                if e.code in PRE_SUBMIT_HTTP:
+                    code = pre_submit_code(json.loads(e.read(65536)))
+            except Exception:
+                pass  # An unreadable error body cannot establish rejection.
+            finally:
+                with suppress(Exception):
+                    e.close()
+            if code is not None:
+                raise OrderRejected("%s HTTP %s Kiwoom %s" % (api_id, e.code, code)) from None
             raise OrderUnknown("%s 응답 불명: HTTP %s" % (api_id, e.code)) from None
-        except Exception as e:      # 타임아웃·연결 끊김: 접수됐을 수 있음
+        except Exception as e:
             raise OrderUnknown("%s 응답 불명: %s" % (api_id, type(e).__name__)) from None
-        rc = data.get("return_code")
-        if rc is None:
-            raise OrderUnknown("%s 응답에 return_code 없음" % api_id)
-        if str(rc) != "0":
-            raise OrderRejected("%s 거부: %s %s" % (api_id, rc, data.get("return_msg")))
-        if not data.get("ord_no"):
-            raise OrderUnknown("%s 응답에 주문번호 없음" % api_id)
-        return str(data["ord_no"])
+        rc = order_return_code(data) if isinstance(data, dict) else None
+        order_no = str(data.get("ord_no") or "").strip() if isinstance(data, dict) else ""
+        if rc == 0 and re.fullmatch(r"[0-9]{1,20}", order_no) and int(order_no):
+            return order_no
+        code = pre_submit_code(data)
+        if code is not None:
+            raise OrderRejected("%s 거부: Kiwoom %s" % (api_id, code))
+        raise OrderUnknown("%s 응답 불명: 주문 접수 여부를 확인할 수 없음" % api_id)
 
     def limit_order(self, side, code, qty, price):
         if side not in ("B", "S") or type(qty) is not int or qty < 1 or price <= 0 or price != int(price):

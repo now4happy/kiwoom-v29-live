@@ -7,13 +7,28 @@
 - 계좌 보유수량이 이 프로그램 DB 수량과 다르거나, 같은 종목에 이 프로그램 것이 아닌 미체결이 있으면
   다른 프로그램(매직스플릿)·수동 주문과 겹친 것으로 보고 그 종목 주문을 멈춘다.
 """
+import re
 from datetime import datetime
 from math import isfinite
 
-from .kiwoom_client import KiwoomError, OrderRejected, OrderUnknown
+from .kiwoom_client import KST, KiwoomError, OrderRejected, OrderUnknown
 from .trader import FEE
 
 DONE, WAIT, HALT = "done", "wait", "halt"
+SUBMIT_WINDOW_S = 10
+RECOVERY_CONFLICT = "CONFLICT:"
+
+
+def candidate_time(ymd, value):
+    value = value.replace(":", "")
+    try:
+        if re.fullmatch(r"[0-9]{6}", value):
+            value = ymd + value
+        if re.fullmatch(r"[0-9]{14}", value):
+            return datetime.strptime(value, "%Y%m%d%H%M%S").replace(tzinfo=KST)
+    except ValueError:
+        pass
+    return None
 
 
 def _join(a, b):
@@ -28,6 +43,7 @@ class Broker:
     def __init__(self, client, store, cfg, log, now):
         self.c, self.s, self.cfg, self.log, self.now = client, store, cfg, log, now
         self.mode = cfg["mode"]
+        self.account_no = (cfg.get("account_no") or "").replace("-", "")
         self.account = "%s(%s)" % (cfg.get("account_label") or "계좌", "real" if self.mode == "real" else "mock")
 
     def _ts(self):
@@ -89,8 +105,8 @@ class Broker:
     # ---------- 전송 ----------
     def send(self, oid):
         o = self.s.order(oid)
-        if o["state"] != "SENDING":
-            return o["state"]
+        if not self.s.mark_submitting(oid, self._ts()):
+            return self.s.order(oid)["state"]
         try:
             ord_no = self.c.limit_order(o["side"], o["code"], int(o["qty"]), int(o["price"]))
         except OrderRejected as e:
@@ -105,6 +121,45 @@ class Broker:
         self.log("info", "[ORDER-ACCEPTED] #%s %s 주문번호 %s" % (oid, o["code"], ord_no))
         return "ACCEPTED"
 
+    def _unknown_candidates(self, order, ymd, opens, hist, mine):
+        """Match by order number, requiring consistent identity across all available observations."""
+        at = order["submitted_at"]
+        if not at:
+            return {}, set()
+        submitted = datetime.fromisoformat(at).astimezone(KST)
+        grouped = {}
+        history_ids = {_no(r["ord_no"]) for r in hist}
+        for row in opens + hist:
+            no = _no(row["ord_no"])
+            if no and no not in mine:
+                grouped.setdefault(no, []).append(row)
+
+        candidates, conflicts = {}, set()
+        for no, rows in grouped.items():
+            same_order = [r["code"] == order["code"] and r["side"] == order["side"]
+                          and r["qty"] == order["qty"] and r["price"] == order["price"]
+                          and not _no(r.get("orig")) for r in rows]
+            if not any(same_order):
+                continue
+            observed_times = [candidate_time(ymd, r["order_time"]) for r in rows if r["order_time"]]
+            in_window = [t is not None and -1 <= (t - submitted).total_seconds() <= SUBMIT_WINDOW_S
+                         for t in observed_times]
+            if not observed_times or any(t is None for t in observed_times):
+                conflicts.add(no)
+                continue
+            if not any(in_window):
+                continue
+            accounts = {r["account"] for r in rows if r["account"]}
+            wrong_account = len(accounts) > 1 or (self.account_no and accounts - {self.account_no})
+            exchanges = {ex for r in rows for ex in r["exchanges"]}
+            is_external = any(r["channel"] and r["channel"] not in {"REST API", "RESTAPI"} for r in rows)
+            if (not all(same_order) or not all(in_window) or wrong_account
+                    or exchanges - {"KRX"} or is_external):
+                conflicts.add(no)
+            elif no in history_ids:
+                candidates[no] = rows[0]["ord_no"]
+        return candidates, conflicts
+
     # ---------- 다음 봉: 정리 ----------
     def settle(self, oid, own_qty):
         """-> (DONE, qty, avg_px) / (WAIT, 사유) / (HALT, 사유)"""
@@ -112,6 +167,8 @@ class Broker:
         st = o["state"]
         if st in ("BLOCKED", "REJECTED"):
             return DONE, 0, 0.0
+        if st == "HALT" and (o["note"] or "").startswith(RECOVERY_CONFLICT):
+            return HALT, o["note"][len(RECOVERY_CONFLICT):]
         if st == "DONE":
             return DONE, int(o["filled_qty"] or 0), float(o["avg_px"] or 0)
         checks = int(o["checks"] or 0) + 1
@@ -135,19 +192,23 @@ class Broker:
                 opens = self.c.open_orders()
                 hist = self.c.order_history(ymd)
                 mine = self.s.known_ord_nos()
-                cand = {}
-                for r in opens + hist:
-                    no = _no(r["ord_no"])
-                    if (no and no not in mine and r["code"] == o["code"] and r["side"] == o["side"]
-                            and r["qty"] == o["qty"] and r["price"] == o["price"] and not _no(r.get("orig"))):
-                        cand[no] = r["ord_no"]
+                cand, conflicts = self._unknown_candidates(o, ymd, opens, hist, mine)
+                foreign_opens = {_no(row["ord_no"]) for row in opens
+                                 if row["code"] == o["code"] and _no(row["ord_no"]) not in mine}
+                # Unconfirmed open rows may represent an order missing from history.
+                # Wait for history if a single plausible open row is still propagating.
+                overlap = len(cand.keys() | foreign_opens) > 1
+                if conflicts or overlap:
+                    reason = "응답 불명 주문의 식별 정보 불일치 또는 외부 주문 중복"
+                    self.s.update_order(oid, state="HALT", note=RECOVERY_CONFLICT + reason)
+                    return HALT, reason
                 if len(cand) != 1:
                     fills = self.c.fills()
                     holding, _ = self.c.holdings().get(o["code"], (0, None))
                     unmatched = sum(f["code"] == o["code"] and _no(f["ord_no"]) not in mine for f in fills)
                     return unresolved("응답 불명 주문 후보 %d건, 미연결 체결 %d건, 보유 %d/DB %d주"
                                       % (len(cand), unmatched, holding, own_qty),
-                                      force_halt=len(cand) > 1 or holding != own_qty or unmatched > 0)
+                                      force_halt=holding != own_qty or unmatched > 0 or not o["submitted_at"])
                 ord_no = next(iter(cand.values()))
                 self.s.update_order(oid, state="ACCEPTED", ord_no=ord_no,
                                     note="응답 불명 -> 조회로 주문번호 확인")
@@ -201,7 +262,9 @@ class Broker:
         opens = [o for o in self.c.open_orders() if o["code"] == code]
         mine = self.s.known_ord_nos()
         foreign = [o for o in opens if _no(o["ord_no"]) not in mine]
-        if foreign:
+        linked = self.s.order(linked_oid) if linked_oid is not None else None
+        recovering = linked and linked["submitted_at"] and not linked["ord_no"]
+        if foreign and not recovering:
             return "CONFLICT:이 프로그램 것이 아닌 미체결 %d건" % len(foreign)
         if linked_oid is None:
             rq, _ = self.c.holdings().get(code, (0, 0))

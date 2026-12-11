@@ -17,6 +17,7 @@ DEFAULTS = {
     "real_confirm": "",
     "quote_env": "mock",
     "account_label": "",
+    "account_no": "",
     "kiwoom": {"appkey_file": "", "secretkey_file": "", "timeout_s": 10, "query_retries": 3,
                "call_gap_s": 0.4, "token_refresh_before_s": 600},
     "db_path": "v29live.db",
@@ -81,6 +82,9 @@ def validate(c):
         raise ConfigError("quote_env 는 mock/real")
     if c["mode"] == "mock" and c["quote_env"] != "mock":
         raise ConfigError("mode=mock 은 quote_env=mock 이어야 합니다 (모의 계좌는 모의 서버만)")
+    account = c.get("account_no", "")
+    if not isinstance(account, str) or (account and not re.fullmatch(r"[0-9]{10}", account.replace("-", ""))):
+        raise ConfigError("account_no 는 비워 두거나 10자리 계좌번호로 설정")
     if c["market"]["bar_label"] not in ("auto", "start", "end"):
         raise ConfigError("market.bar_label 은 auto/start/end")
     if not c["symbols"]:

@@ -35,6 +35,7 @@ class FakeKiwoom:
         self.hide_order_history = False
         self.delay_fills = False
         self.timeout_before_cancel = False
+        self.timeout_after_cancel = False
         self.omit_sellable_quantity = False
         self.reject_next = 0
         self.token_error_once = False
@@ -126,7 +127,9 @@ class FakeKiwoom:
         if self.hide_open_orders:
             return self.ok(oso=[])
         rows = [dict(ord_no=o["ord_no"], stk_cd=o["code"], io_tp_nm="+매수" if o["side"] == "B" else "-매도",
-                     ord_qty=str(o["qty"]), oso_qty=str(o["remain"]), ord_pric=str(o["price"]))
+                     ord_qty=str(o["qty"]), oso_qty=str(o["remain"]), ord_pric=str(o["price"]),
+                     tm=o["at"].strftime("%H%M%S"), stex_tp=o.get("exchange", "1"),
+                     acnt_no=o.get("account", ""))
                 for o in self.orders.values() if o["remain"] > 0]
         rows += self.foreign_open
         return self.ok(oso=rows)
@@ -151,7 +154,9 @@ class FakeKiwoom:
             rows.append(dict(ord_no=o["ord_no"], stk_cd="A" + o["code"],
                              io_tp_nm="+매수" if o["side"] == "B" else "-매도", ord_qty=str(o["qty"]),
                              cntr_qty=str(filled), cntr_uv=str(int(amt / filled) if filled else 0),
-                             ord_remnq=str(o["remain"]), ord_uv=str(o["price"]), ori_ord=""))
+                             ord_remnq=str(o["remain"]), ord_uv=str(o["price"]), ori_ord="",
+                             ord_tm=o["at"].strftime("%H:%M:%S"), dmst_stex_tp=o.get("exchange", "KRX"),
+                             acnt_no=o.get("account", ""), comm_ord_tp=o.get("channel", "REST API")))
         return self.ok(acnt_ord_cntr_prps_dtl=rows)
 
     # ---- 주문 ----
@@ -167,7 +172,7 @@ class FakeKiwoom:
     def _order(self, side, body):
         if self.reject_next:
             self.reject_next -= 1
-            return {"return_code": 1, "return_msg": "주문 거부(가짜)"}, {}
+            return {"return_code": 1517, "return_msg": "입력 값 형식 오류(가짜)"}, {}
         if self.timeout_before_accept:
             self.timeout_before_accept -= 1
             raise TimeoutError("timed out")
@@ -197,6 +202,8 @@ class FakeKiwoom:
         no = "%07d" % self.seq
         self.orders[no] = dict(ord_no=no, code=o["code"], side=o["side"], qty=0, remain=0, price=0,
                                kind="cancel", orig=o["ord_no"], at=self.now())
+        if self.timeout_after_cancel:
+            raise TimeoutError("cancel response lost after acceptance")
         return self.ok(ord_no=no)
 
     # ---- 체결 ----

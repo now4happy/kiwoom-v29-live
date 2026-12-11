@@ -7,7 +7,7 @@ SCHEMA = """
 create table if not exists engine_state (code text primary key, state text not null, updated_at text);
 create table if not exists orders (
   id integer primary key, code text, side text, qty integer, price real, state text, ord_no text,
-  created_at text, bar_day text, bar_m integer, filled_qty integer default 0, avg_px real, note text,
+  created_at text, submitted_at text, bar_day text, bar_m integer, filled_qty integer default 0, avg_px real, note text,
   checks integer default 0, mode text);
 create table if not exists events (id integer primary key, at text, code text, kind text, msg text);
 create table if not exists settings_log (id integer primary key, at text, code text, field text, old text,
@@ -31,6 +31,9 @@ class Store:
         self.con.execute("pragma journal_mode=wal")
         self.con.execute("pragma synchronous=" + synchronous)
         self.con.executescript(SCHEMA)
+        columns = {row[1] for row in self.con.execute("pragma table_info(orders)")}
+        if "submitted_at" not in columns:
+            self.con.execute("alter table orders add column submitted_at text")
 
     def close(self):
         self.con.close()
@@ -58,6 +61,12 @@ class Store:
         return self.con.execute(
             "insert into orders(code,side,qty,price,state,created_at,bar_day,bar_m,mode,note) values(?,?,?,?,?,?,?,?,?,?)",
             (code, side, qty, price, state, at, day, m, mode, note)).lastrowid
+
+    def mark_submitting(self, oid, at):
+        cursor = self.con.execute(
+            "update orders set submitted_at=? where id=? and state='SENDING' and submitted_at is null",
+            (at, oid))
+        return cursor.rowcount == 1
 
     def update_order(self, oid, **kw):
         keys = sorted(kw)

@@ -3,6 +3,7 @@
   "real_confirm": "",
   "quote_env": "mock",
   "account_label": "",
+  "account_no": "",
   "kiwoom": {
     "appkey_file": "",
     "secretkey_file": "",

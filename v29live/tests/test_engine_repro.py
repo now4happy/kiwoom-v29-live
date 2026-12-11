@@ -16,7 +16,7 @@ from v29live.trader import Trader, make_cfg
 from . import helpers as H
 from .fake_kiwoom import synth_csv
 
-ENGINE_SHA256 = "b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3"   # 원본 ZIP src/v29.py
+ENGINE_SHA256 = "b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3"   # pragma: allowlist secret (public checksum of the original src/v29.py)
 DAYS = ["2025-06-%02d" % d for d in (2, 4, 5, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 23, 24, 25, 26, 27, 30)]
 
 
