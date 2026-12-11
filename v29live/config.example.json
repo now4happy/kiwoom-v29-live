@@ -30,7 +30,8 @@
     "max_consecutive_errors": 5,
     "min_cash_reserve_krw": 0,
     "unknown_order_grace_bars": 3,
-    "cancel_wait_bars": 3
+    "cancel_wait_bars": 3,
+    "unknown_order_link": "sole_candidate"
   },
   "exclude_symbols": [],
   "telegram": {

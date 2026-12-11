@@ -7,7 +7,7 @@ from v29live import config as C
 from v29live.kiwoom_client import Client
 from v29live.runner import KST, Runner
 
-from .fake_kiwoom import FakeKiwoom, bars_from_csv
+from .fake_kiwoom import FAKE_ACCOUNT, FakeKiwoom, bars_from_csv
 
 
 class Clock:
@@ -22,7 +22,7 @@ class Clock:
 
 
 def write_cfg(d, mode="mock", seed=60_000_000, code="475050", **over):
-    raw = {"mode": mode, "quote_env": "mock", "db_path": os.path.join(d, "v29.db"), "db_synchronous": "NORMAL",
+    raw = {"mode": mode, "quote_env": "mock", "account_no": FAKE_ACCOUNT, "db_path": os.path.join(d, "v29.db"), "db_synchronous": "NORMAL",
            "lock_path": os.path.join(d, "v29.lock"), "log_path": os.path.join(d, "v29.log"),
            "kiwoom": {"appkey_file": "", "secretkey_file": "", "call_gap_s": 0},
            "risk": {"daily_loss_limit_pct": 100.0},

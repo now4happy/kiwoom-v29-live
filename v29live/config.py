@@ -27,7 +27,8 @@ DEFAULTS = {
     "market": {"start": "08:58", "end": "15:40", "bar_label": "auto", "bar_settle_s": 3,
                "max_quote_age_s": 75, "special_sessions": {}},
     "risk": {"daily_loss_limit_krw": None, "daily_loss_limit_pct": 5.0, "max_consecutive_errors": 5,
-             "min_cash_reserve_krw": 0, "unknown_order_grace_bars": 3, "cancel_wait_bars": 3},
+             "min_cash_reserve_krw": 0, "unknown_order_grace_bars": 3, "cancel_wait_bars": 3,
+             "unknown_order_link": "sole_candidate"},
     "exclude_symbols": [],
     "telegram": {"token_file": "", "token": "", "chat_id": "", "allowed_user_ids": [],
                  "input_timeout_s": 300, "confirm_timeout_s": 120, "poll": True},
@@ -85,6 +86,12 @@ def validate(c):
     account = c.get("account_no", "")
     if not isinstance(account, str) or (account and not re.fullmatch(r"[0-9]{10}", account.replace("-", ""))):
         raise ConfigError("account_no 는 비워 두거나 10자리 계좌번호로 설정")
+    db_name = os.path.basename(str(c["db_path"])).lower()
+    if not db_name.endswith(".db") or db_name == "orders.db" or re.fullmatch(r"r[0-9]+.*\.db", db_name):
+        raise ConfigError("db_path 는 v29 전용 .db 파일이어야 합니다 (매직스플릿 orders.db·계좌 DB 이름 금지): %s" % db_name)
+    paths = [os.path.abspath(str(c[k])) for k in ("db_path", "lock_path", "log_path")]
+    if len(set(paths)) != 3:
+        raise ConfigError("db_path·lock_path·log_path 는 서로 다른 파일이어야 합니다")
     if c["market"]["bar_label"] not in ("auto", "start", "end"):
         raise ConfigError("market.bar_label 은 auto/start/end")
     if not c["symbols"]:
@@ -111,6 +118,8 @@ def validate(c):
         s.setdefault("enabled", True)
         s.setdefault("name", code)
     r = c["risk"]
+    if r.get("unknown_order_link") not in ("sole_candidate", "halt"):
+        raise ConfigError("risk.unknown_order_link 는 sole_candidate/halt")
     if r["daily_loss_limit_krw"] is None and r["daily_loss_limit_pct"] is None:
         raise ConfigError("risk.daily_loss_limit_krw 또는 daily_loss_limit_pct 중 하나는 있어야 합니다")
     t = c["telegram"]

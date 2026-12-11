@@ -12,6 +12,7 @@ from v29live import engine_v29 as v29
 
 KST = timezone(timedelta(hours=9))
 BROWSER_UA_PREFIX = "Mozilla/5.0"
+FAKE_ACCOUNT = "0000000001"                   # 가짜 계좌번호(실계좌 아님)
 
 
 class FakeKiwoom:
@@ -129,7 +130,7 @@ class FakeKiwoom:
         rows = [dict(ord_no=o["ord_no"], stk_cd=o["code"], io_tp_nm="+매수" if o["side"] == "B" else "-매도",
                      ord_qty=str(o["qty"]), oso_qty=str(o["remain"]), ord_pric=str(o["price"]),
                      tm=o["at"].strftime("%H%M%S"), stex_tp=o.get("exchange", "1"),
-                     acnt_no=o.get("account", ""))
+                     acnt_no=o.get("account", FAKE_ACCOUNT))
                 for o in self.orders.values() if o["remain"] > 0]
         rows += self.foreign_open
         return self.ok(oso=rows)
@@ -156,7 +157,7 @@ class FakeKiwoom:
                              cntr_qty=str(filled), cntr_uv=str(int(amt / filled) if filled else 0),
                              ord_remnq=str(o["remain"]), ord_uv=str(o["price"]), ori_ord="",
                              ord_tm=o["at"].strftime("%H:%M:%S"), dmst_stex_tp=o.get("exchange", "KRX"),
-                             acnt_no=o.get("account", ""), comm_ord_tp=o.get("channel", "REST API")))
+                             comm_ord_tp=o.get("channel", "REST API")))   # kt00007 명세에는 acnt_no 가 없다
         return self.ok(acnt_ord_cntr_prps_dtl=rows)
 
     # ---- 주문 ----

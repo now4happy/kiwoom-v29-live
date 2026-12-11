@@ -7,6 +7,7 @@
 """
 import json
 import re
+import socket
 import time
 import urllib.error
 import urllib.request
@@ -70,6 +71,8 @@ def order_identity(row):
         value = "" if raw is None else str(raw).strip().upper()
         if value:
             exchanges.append({"1": "KRX", "2": "NXT", "0": "SOR", "통합": "SOR"}.get(value, value))
+    if str(row.get("sor_yn") or "").strip().upper() == "Y":
+        exchanges.append("SOR")
     return dict(order_time=str(row.get("ord_tm") or row.get("tm") or "").strip(),
                 account=str(row.get("acnt_no") or "").strip().replace("-", ""),
                 exchanges=tuple(exchanges),
@@ -86,6 +89,16 @@ class OrderRejected(KiwoomError):
 
 class OrderUnknown(KiwoomError):
     """접수 여부 불명. 다시 보내지 말고 미체결·주문내역으로 확인."""
+
+
+def never_sent(error):
+    """True only for failures that happen before any request byte can reach Kiwoom.
+
+    Connection refused and name resolution failures occur before the TCP/TLS session exists. Every other
+    transport failure (timeouts, resets, TLS errors, read failures) may happen after Kiwoom accepted the order.
+    """
+    reason = getattr(error, "reason", error)
+    return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -299,6 +312,9 @@ class Client:
                 raise OrderRejected("%s HTTP %s Kiwoom %s" % (api_id, e.code, code)) from None
             raise OrderUnknown("%s 응답 불명: HTTP %s" % (api_id, e.code)) from None
         except Exception as e:
+            if never_sent(e):
+                raise OrderRejected("%s 전송 전 연결 실패(접수 안 됨): %s" % (
+                    api_id, type(getattr(e, "reason", e)).__name__)) from None
             raise OrderUnknown("%s 응답 불명: %s" % (api_id, type(e).__name__)) from None
         rc = order_return_code(data) if isinstance(data, dict) else None
         order_no = str(data.get("ord_no") or "").strip() if isinstance(data, dict) else ""

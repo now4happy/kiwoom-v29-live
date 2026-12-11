@@ -8,7 +8,7 @@ create table if not exists engine_state (code text primary key, state text not n
 create table if not exists orders (
   id integer primary key, code text, side text, qty integer, price real, state text, ord_no text,
   created_at text, submitted_at text, bar_day text, bar_m integer, filled_qty integer default 0, avg_px real, note text,
-  checks integer default 0, mode text);
+  checks integer default 0, mode text, cancel_at text);
 create table if not exists events (id integer primary key, at text, code text, kind text, msg text);
 create table if not exists settings_log (id integer primary key, at text, code text, field text, old text,
   new text, source text, ref text, state text);
@@ -34,6 +34,8 @@ class Store:
         columns = {row[1] for row in self.con.execute("pragma table_info(orders)")}
         if "submitted_at" not in columns:
             self.con.execute("alter table orders add column submitted_at text")
+        if "cancel_at" not in columns:
+            self.con.execute("alter table orders add column cancel_at text")
 
     def close(self):
         self.con.close()

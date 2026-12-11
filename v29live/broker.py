@@ -17,6 +17,7 @@ from .trader import FEE
 DONE, WAIT, HALT = "done", "wait", "halt"
 SUBMIT_WINDOW_S = 10
 RECOVERY_CONFLICT = "CONFLICT:"
+REST_CHANNELS = {"REST API", "RESTAPI"}
 
 
 def candidate_time(ymd, value):
@@ -68,6 +69,11 @@ class Broker:
                 reason, info = self._checks(code, side, qty, price, own_qty)
             except KiwoomError as e:
                 reason = "주문 전 조회 실패: %s" % e
+        if not reason:
+            # Broker reads (and their retries) take time: the quote must still be fresh when the order is sent.
+            age = (self.now() - quote_end).total_seconds()
+            if age > self.cfg["market"]["max_quote_age_s"]:
+                reason = "주문 전 조회 중 시세가 오래됨 (%.0f초)" % age
         state = "BLOCKED" if reason else "SENDING"
         oid = self.s.new_order(code, side, qty, price, state, self._ts(), day, m, self.mode, reason or info)
         if reason:
@@ -122,7 +128,16 @@ class Broker:
         return "ACCEPTED"
 
     def _unknown_candidates(self, order, ymd, opens, hist, mine):
-        """Match by order number, requiring consistent identity across all available observations."""
+        """Match by order number, requiring consistent identity across all available observations.
+
+        Field evidence (Kiwoom REST spec): ka10075 rows carry acnt_no/stex_tp/stex_tp_txt/sor_yn and kt00007 rows
+        carry dmst_stex_tp/comm_ord_tp but no account number. Both queries are scoped to the token's account.
+        - account: every observed acnt_no must equal account_no; an observed acnt_no with no configured
+          account_no cannot be verified -> conflict. Absent everywhere -> token account scope only.
+        - exchange: at least one row must state the exchange and every stated exchange must be KRX.
+        - channel: the kt00007 row must state comm_ord_tp and it must be a REST channel.
+        A missing exchange or channel is missing evidence and is treated as a conflict (HALT, no link).
+        """
         at = order["submitted_at"]
         if not at:
             return {}, set()
@@ -150,11 +165,12 @@ class Broker:
             if not any(in_window):
                 continue
             accounts = {r["account"] for r in rows if r["account"]}
-            wrong_account = len(accounts) > 1 or (self.account_no and accounts - {self.account_no})
+            wrong_account = bool(accounts) and (len(accounts) > 1 or accounts != {self.account_no})
             exchanges = {ex for r in rows for ex in r["exchanges"]}
-            is_external = any(r["channel"] and r["channel"] not in {"REST API", "RESTAPI"} for r in rows)
+            channels = [r["channel"] for r in hist if _no(r["ord_no"]) == no]
+            not_rest = any(ch not in REST_CHANNELS for ch in channels)     # '' (missing) is not REST either
             if (not all(same_order) or not all(in_window) or wrong_account
-                    or exchanges - {"KRX"} or is_external):
+                    or exchanges != {"KRX"} or not_rest):
                 conflicts.add(no)
             elif no in history_ids:
                 candidates[no] = rows[0]["ord_no"]
@@ -195,11 +211,21 @@ class Broker:
                 cand, conflicts = self._unknown_candidates(o, ymd, opens, hist, mine)
                 foreign_opens = {_no(row["ord_no"]) for row in opens
                                  if row["code"] == o["code"] and _no(row["ord_no"]) not in mine}
+                # Any other order of this account on the managed symbol today (not ours, not a cancel of ours)
+                # breaks the operating rule that managed symbols are not shared, so ownership cannot be inferred.
+                foreign_hist = {_no(row["ord_no"]) for row in hist
+                                if row["code"] == o["code"] and _no(row["ord_no"]) not in mine
+                                and _no(row.get("orig")) not in mine}
                 # Unconfirmed open rows may represent an order missing from history.
                 # Wait for history if a single plausible open row is still propagating.
-                overlap = len(cand.keys() | foreign_opens) > 1
+                overlap = len(cand.keys() | foreign_opens | foreign_hist) > 1
                 if conflicts or overlap:
-                    reason = "응답 불명 주문의 식별 정보 불일치 또는 외부 주문 중복"
+                    reason = "응답 불명 주문의 식별 정보 불일치·누락 또는 외부 주문 중복"
+                    self.s.update_order(oid, state="HALT", note=RECOVERY_CONFLICT + reason)
+                    return HALT, reason
+                if cand and self.cfg["risk"].get("unknown_order_link", "sole_candidate") == "halt":
+                    reason = ("응답 불명 주문 후보 1건(주문번호 %s): 자동 연결 꺼짐(risk.unknown_order_link=halt), "
+                              "수동 확인" % next(iter(cand.values())))
                     self.s.update_order(oid, state="HALT", note=RECOVERY_CONFLICT + reason)
                     return HALT, reason
                 if len(cand) != 1:
@@ -217,7 +243,9 @@ class Broker:
 
             if o["state"] == "ACCEPTED":
                 # Persist intent before the non-idempotent cancel request.
-                self.s.update_order(oid, state="CANCELING")
+                self.s.update_order(oid, state="CANCELING", cancel_at=self._ts())
+                self.log("info", "[CANCEL-SEND] #%s %s 주문번호 %s 시각=%s 제출=%s" % (
+                    oid, o["code"], o["ord_no"], self._ts(), o["submitted_at"]))
                 try:
                     self.c.cancel(o["code"], o["ord_no"])
                 except (OrderRejected, OrderUnknown) as e:
