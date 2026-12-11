@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import urllib.parse
 
 MODES = ("dryrun", "mock", "real")
 REAL_CONFIRM = "REAL-ORDERS-ON"
@@ -24,6 +25,7 @@ DEFAULTS = {
     "db_synchronous": "FULL",
     "lock_path": "v29live.lock",
     "log_path": "v29live.log",
+    "heartbeat_path": "",
     "market": {"start": "08:58", "end": "15:40", "bar_label": "auto", "bar_settle_s": 3,
                "max_quote_age_s": 75, "special_sessions": {}},
     "risk": {"daily_loss_limit_krw": None, "daily_loss_limit_pct": 5.0, "max_consecutive_errors": 5,
@@ -32,7 +34,9 @@ DEFAULTS = {
              "watch_interval_s": 15, "order_cancel_after_s": 180, "quote_error_cancel_after_s": 60,
              "unknown_order_timeout_s": 180, "cancel_wait_timeout_s": 180, "query_failure_alert_s": 60,
              "alert_retry_interval_s": 30, "alert_failure_escalate_count": 3,
-             "alert_fallback_webhook": "", "alert_fallback_log_path": ""},
+             "alert_fallback_webhook": "", "alert_fallback_log_path": "",
+             "heartbeat_interval_s": 5, "heartbeat_stale_s": 30,
+             "watchdog_poll_s": 10, "watchdog_alert_cooldown_s": 120},
     "exclude_symbols": [],
     "telegram": {"token_file": "", "token": "", "chat_id": "", "allowed_user_ids": [],
                  "input_timeout_s": 300, "confirm_timeout_s": 120, "poll": True},
@@ -98,6 +102,10 @@ def validate(c):
     paths = [os.path.abspath(str(c[k])) for k in ("db_path", "lock_path", "log_path")]
     if len(set(paths)) != 3:
         raise ConfigError("db_path·lock_path·log_path 는 서로 다른 파일이어야 합니다")
+    hbp = str(c.get("heartbeat_path") or "").strip()
+    if hbp and os.path.abspath(hbp) in set(paths):
+        raise ConfigError("heartbeat_path 는 db_path·lock_path·log_path 와 달라야 합니다")
+    c["heartbeat_path"] = hbp
     if c["market"]["bar_label"] not in ("auto", "start", "end"):
         raise ConfigError("market.bar_label 은 auto/start/end")
     if not c["symbols"]:
@@ -129,7 +137,8 @@ def validate(c):
     if r["daily_loss_limit_krw"] is None and r["daily_loss_limit_pct"] is None:
         raise ConfigError("risk.daily_loss_limit_krw 또는 daily_loss_limit_pct 중 하나는 있어야 합니다")
     for k in ("watch_interval_s", "order_cancel_after_s", "quote_error_cancel_after_s",
-              "unknown_order_timeout_s", "cancel_wait_timeout_s", "query_failure_alert_s"):
+              "unknown_order_timeout_s", "cancel_wait_timeout_s", "query_failure_alert_s",
+              "heartbeat_interval_s", "heartbeat_stale_s", "watchdog_poll_s"):
         try:
             v = float(r.get(k))
         except (TypeError, ValueError):
@@ -137,13 +146,14 @@ def validate(c):
         if not (v > 0):
             raise ConfigError("risk.%s 는 0보다 커야 합니다" % k)
         r[k] = v
-    try:
-        retry_s = float(r.get("alert_retry_interval_s", 30))
-    except (TypeError, ValueError):
-        raise ConfigError("risk.alert_retry_interval_s 는 0 이상 숫자여야 합니다") from None
-    if retry_s < 0:
-        raise ConfigError("risk.alert_retry_interval_s 는 0 이상이어야 합니다")
-    r["alert_retry_interval_s"] = retry_s
+    for k, default_v in (("alert_retry_interval_s", 30), ("watchdog_alert_cooldown_s", 120)):
+        try:
+            non_neg = float(r.get(k, default_v))
+        except (TypeError, ValueError):
+            raise ConfigError("risk.%s 는 0 이상 숫자여야 합니다" % k) from None
+        if non_neg < 0:
+            raise ConfigError("risk.%s 는 0 이상이어야 합니다" % k)
+        r[k] = non_neg
     try:
         esc = int(r.get("alert_failure_escalate_count", 3))
     except (TypeError, ValueError):
@@ -152,16 +162,51 @@ def validate(c):
         raise ConfigError("risk.alert_failure_escalate_count 는 1 이상이어야 합니다")
     r["alert_failure_escalate_count"] = esc
     wh = str(r.get("alert_fallback_webhook") or "").strip()
-    if wh and not (wh.startswith("http://") or wh.startswith("https://")):
-        raise ConfigError("risk.alert_fallback_webhook 은 http:// 또는 https:// URL 이어야 합니다")
+    if wh:
+        if any(ch.isspace() for ch in wh):
+            raise ConfigError("risk.alert_fallback_webhook 에 공백을 넣을 수 없습니다")
+        parsed = urllib.parse.urlsplit(wh)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ConfigError("risk.alert_fallback_webhook 은 유효한 http:// 또는 https:// URL 이어야 합니다")
     r["alert_fallback_webhook"] = wh
     flp = str(r.get("alert_fallback_log_path") or "").strip()
-    if flp and os.path.abspath(flp) in set(paths[:2]):
-        raise ConfigError("risk.alert_fallback_log_path 는 db_path·lock_path 와 달라야 합니다")
+    if flp and os.path.abspath(flp) in set(paths) | {resolve_heartbeat_path(c)}:
+        raise ConfigError("risk.alert_fallback_log_path 는 db_path·lock_path·log_path·heartbeat_path 와 달라야 합니다")
     r["alert_fallback_log_path"] = flp
     t = c["telegram"]
     t["allowed_user_ids"] = [int(x) for x in t.get("allowed_user_ids") or []]
     return c
+
+
+def resolve_heartbeat_path(c):
+    """Return configured heartbeat_path or default next to db_path."""
+    hbp = str(c.get("heartbeat_path") or "").strip()
+    if hbp:
+        return os.path.abspath(hbp)
+    return os.path.abspath(str(c["db_path"])) + ".heartbeat.json"
+
+
+def alert_warnings(c):
+    """Return clear configuration warnings when fallback alert defaults remain empty."""
+    warnings = []
+    r = c.get("risk") or {}
+    t = c.get("telegram") or {}
+    wh = str(r.get("alert_fallback_webhook") or "").strip()
+    flp = str(r.get("alert_fallback_log_path") or "").strip()
+    has_tg = bool((t.get("token") or t.get("token_file")) and t.get("chat_id"))
+    if not wh:
+        warnings.append(
+            "risk.alert_fallback_webhook 이 비어 있습니다: 텔레그램 장애·프로세스 중단 시 외부 사용자 전달 경로가 없습니다."
+        )
+    if not flp:
+        warnings.append(
+            "risk.alert_fallback_log_path 가 비어 있습니다: 텔레그램 장애 시 별도 대체 알림 JSONL 파일이 기록되지 않습니다."
+        )
+    if not has_tg and not wh:
+        warnings.append(
+            "텔레그램과 risk.alert_fallback_webhook 이 모두 비어 있어 외부 사용자 알림 채널이 전혀 없습니다."
+        )
+    return warnings
 
 
 def load(path):

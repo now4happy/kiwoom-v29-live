@@ -7,8 +7,11 @@
 """
 import json
 import logging
+import os
+import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from . import config as C
@@ -39,6 +42,8 @@ class Runner:
         self.now = now or (lambda: datetime.now(KST))
         self.sleep = sleep
         self._lock = threading.RLock()
+        self._symbol_locks_guard = threading.Lock()
+        self._symbol_locks = {}
         self.store = Store(cfg["db_path"], cfg.get("db_synchronous", "FULL"))
         prefix = "" if self.mode == "real" else "[%s] " % self.mode.upper()
         self.tg = Telegram(cfg["telegram"], self.store, self.log, transport=tg_transport,
@@ -47,18 +52,45 @@ class Runner:
         self.alerts = AlertDispatcher(self.tg, self.store, cfg, self.now,
                                       fallback_transport=fallback_transport, fallback_sink=fallback_sink)
         self.client = client
-        self.broker = Broker(client, self.store, cfg, self.log, self.now, lock=self._lock) if self.mode in ("mock", "real") else None
+        self.broker = Broker(
+            client, self.store, cfg, self.log, self.now, lock=self._lock, lock_for_code=self.symbol_lock
+        ) if self.mode in ("mock", "real") else None
         self.specs = {s["code"]: s for s in cfg["symbols"] if s.get("enabled", True)}
         self.traders = {}
         self.errors = 0
         self._last_err = {}
         self.next_poll = {}
         self.watcher = CancelWatcher(
-            self.broker, self.store, cfg, self.log, self.now, lock=self._lock,
+            self.broker, self.store, cfg, self.log, self.now, lock=self._lock, lock_for_code=self.symbol_lock,
             own_qty_fn=lambda code: self.traders[code].e.shares if code in self.traders else 0,
             on_settled=self.apply_order_result, on_halt=self.halt, alerts=self.alerts,
             quote_errors_fn=lambda: self.errors,
         )
+        self._stop_event = threading.Event()
+        self._tg_thread = None
+        self._hb_thread = None
+        self._quote_thread = None
+        self._quote_pool = None
+        self._quote_inflight_lock = threading.Lock()
+        self._quote_inflight = set()
+        self._started_at = None
+        self._hb_seq = 0
+        self._quote_seq = 0
+        self._quote_loop_epoch = None
+        self._quote_loop_at = None
+        self._last_quote_ok_at = None
+        self._last_quote_error = None
+        self._tg_poll_epoch = None
+        self._tg_poll_at = None
+        self._tg_poll_error = None
+
+    def symbol_lock(self, code):
+        with self._symbol_locks_guard:
+            lk = self._symbol_locks.get(code)
+            if lk is None:
+                lk = threading.RLock()
+                self._symbol_locks[code] = lk
+            return lk
 
     # ---------- 로그·알림 ----------
     def log(self, level, msg, code=None, notify=None, critical=False, dedup_key=None):
@@ -69,30 +101,36 @@ class Runner:
         if notify or (notify is None and level == "error"):
             key = dedup_key or msg[:80]
             t = self.now().timestamp()
-            if t - self._last_err.get(key, 0) > 600:        # 같은 오류는 10분에 한 번만
-                self._last_err[key] = t
+            with self._lock:
+                should_send = t - self._last_err.get(key, 0) > 600        # 같은 오류는 10분에 한 번만
+                if should_send:
+                    self._last_err[key] = t
+            if should_send:
                 tg_msg = ("⚠️ 오류: " if level == "error" else "") + msg
-                self.alerts.dispatch(level, tg_msg, code=code, critical=critical or (level == "error"),
-                                     dedup_key=dedup_key)
+                self.alerts.enqueue_or_dispatch(
+                    level, tg_msg, code=code, critical=critical or (level == "error"), dedup_key=dedup_key
+                )
 
     # ---------- 상태 ----------
     def halts(self):
         return self.store.get("halts", {})
 
     def halt(self, code, reason):
+        notify_msg = None
         with self._lock:
             h = self.halts()
             if code not in h:
                 h[code] = reason
                 self.store.put("halts", h)
-                self.log("error", "%s 주문 중지: %s" % (code, reason), code, notify=True,
-                         critical=True, dedup_key="halt:%s" % code)
+                notify_msg = "%s 주문 중지: %s" % (code, reason)
+        if notify_msg is not None:
+            self.log("error", notify_msg, code, notify=True, critical=True, dedup_key="halt:%s" % code)
 
     def link(self, code):
         return self.store.get("link:" + code)
 
     def save(self, code, oid="keep"):
-        with self._lock:
+        with self.symbol_lock(code):
             t = self.traders[code]
             with self.store.tx():
                 self.store.save_state(code, t.dump(), self.now().isoformat(timespec="seconds"))
@@ -101,7 +139,8 @@ class Runner:
 
     def apply_order_result(self, code, oid, qty, px, m=None, now_dt=None):
         """확정된 브로커 체결 결과를 Trader 원장에 최대 1회 원자적으로 반영한다."""
-        with self._lock:
+        fill_msg = None
+        with self.symbol_lock(code):
             t = self.traders.get(code)
             if t is None:
                 return False
@@ -127,13 +166,17 @@ class Runner:
                 if oid is not None and o is not None and o.get("state") == "DONE":
                     if not self.store.mark_applied(oid, at):
                         return False
-                self._apply(code, m, qty, px)
+                fill_msg = self._apply(code, m, qty, px, emit_notify=False)
                 self.save(code, None)
-            return True
+        if fill_msg:
+            self.log("info", fill_msg, code, notify=True)
+        return True
 
     # ---------- 시작 ----------
     def start(self):
+        pending_halts = []
         with self._lock:
+            self._started_at = self.now().isoformat(timespec="seconds")
             for code, spec in self.specs.items():
                 text = self.store.load_state(code)
                 if text:
@@ -171,18 +214,23 @@ class Runner:
                                 self.save(code)
                             oid = self.link(code)
                     if t.e.pending and oid is None:
-                        self.halt(code, "엔진에 주문이 있는데 기록장 연결이 없음(전송 전 종료 추정, 수동 확인)")
+                        pending_halts.append((code, "엔진에 주문이 있는데 기록장 연결이 없음(전송 전 종료 추정, 수동 확인)"))
                         continue
                     try:
                         reason = self.broker.startup_check(code, t.e.shares, oid)
                     except KiwoomError as e:
                         reason = "시작 대조 조회 실패: %s" % e
                     if reason:
-                        self.halt(code, reason)
-            self.alerts.dispatch("info", "v29 시작 (%s)\n%s" % (self.mode, self.status_line()), keyboard=True)
+                        pending_halts.append((code, reason))
+        for code, reason in pending_halts:
+            self.halt(code, reason)
+        for warn in C.alert_warnings(self.cfg):
+            self.log("warning", warn, notify=False)
+        self.write_heartbeat(clean_shutdown=False)
+        self.alerts.enqueue_or_dispatch("info", "v29 시작 (%s)\n%s" % (self.mode, self.status_line()), keyboard=True)
 
     # ---------- 설정 변경 ----------
-    def apply_queued(self, code):
+    def apply_queued(self, code, on_log=None):
         t = self.traders[code]
         q = self.store.take_settings(code)
         if not q or t.e.pending:
@@ -191,13 +239,14 @@ class Runner:
         ratio = q.get("core_ratio", (t.e.c.ratio, None))[0]
         old = (t.e.c.seed, t.e.c.ratio, t.e.budget, t.e.core, t.e.reserve, t.e.vault)
         at = self.now().isoformat(timespec="seconds")
+        emit = on_log or (lambda lv, m, c, n: self.log(lv, m, c, notify=n))
         try:
             d = t.apply_capital(seed, ratio)
         except LedgerError as e:
             self.store.clear_settings(code)
             self.store.log_setting(at, code, "seed/core_ratio", "%s/%s" % old[:2], "%s/%s" % (seed, ratio),
                                    "apply", "", "REFUSED")
-            self.log("error", "%s 설정 반영 거부: %s" % (code, e), code)
+            emit("error", "%s 설정 반영 거부: %s" % (code, e), code, None)
             return False
         self.store.clear_settings(code)
         ref = self.store.get("day_ref:" + t.e.day) or {}
@@ -211,7 +260,7 @@ class Runner:
                    code, fmt_won(old[0]), fmt_won(seed), old[1] * 100, ratio * 100, fmt_won(old[2]),
                    fmt_won(t.e.budget), fmt_won(t.e.core), fmt_won(t.e.reserve), fmt_won(t.e.vault),
                    t.e.shares, len(t.e.stack)))
-        self.log("info", msg.replace("\n", " | "), code, notify=True)
+        emit("info", msg.replace("\n", " | "), code, True)
         return True
 
     def request(self, code, field, value, source, ref):
@@ -291,7 +340,15 @@ class Runner:
             parts.append("%s 중지: %s" % (c, r))
         ast = self.alerts.status_summary()
         if int(ast.get("consecutive_failures") or 0) > 0:
-            parts.append("⚠️ 알림 전달 실패 %d회" % ast["consecutive_failures"])
+            fb = ast.get("last_fallback_status") or "UNCONFIGURED"
+            if ast.get("last_fallback_delivered"):
+                parts.append("⚠️ 알림 전달 실패 %d회 (대체 전달됨)" % ast["consecutive_failures"])
+            elif fb == "LOGGED_ONLY":
+                parts.append("⚠️ 알림 전달 실패 %d회 (로그만 기록됨, 외부 미전달)" % ast["consecutive_failures"])
+            elif fb == "UNCONFIGURED":
+                parts.append("⚠️ 알림 전달 실패 %d회 (대체 경로 미설정)" % ast["consecutive_failures"])
+            else:
+                parts.append("⚠️ 알림 전달 실패 %d회 (대체 전달 실패: %s)" % (ast["consecutive_failures"], fb))
         return "상태: " + ("; ".join(parts) if parts else "정상")
 
     def _today_pnl(self, code, px):
@@ -362,13 +419,14 @@ class Runner:
 
     def system_info(self):
         import hashlib
-        import os
         p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine_v29.py")
         with open(p, "rb") as f:
             h = hashlib.sha256(f.read()).hexdigest()[:12]
+        warns = C.alert_warnings(self.cfg)
+        warn_line = ("\n⚠️ " + " / ".join(warns)) if warns else ""
         return ("🚀 시스템 정보 (이 버튼은 코드 실행·업데이트·배포를 하지 않습니다)\n버전 %s · 엔진 sha256 %s…\n"
-                "모드 %s · 종목 %s\n%s\n업데이트는 서버에서 사람이 배포·재시작합니다." % (
-                    VERSION, h, self.mode, ", ".join(self.specs), self.status_line()))
+                "모드 %s · 종목 %s\n%s%s\n업데이트는 서버에서 사람이 배포·재시작합니다." % (
+                    VERSION, h, self.mode, ", ".join(self.specs), self.status_line(), warn_line))
 
     def symbol_list(self):
         lines = ["📋 종목 목록"]
@@ -433,58 +491,113 @@ class Runner:
 
     def watch_orders(self, force=False):
         """시세 폴링과 독립적으로 미정리 주문·미반영 체결을 1회 감시한다."""
-        with self._lock:
-            return self.watcher.poll_once(force=force)
+        return self.watcher.poll_once(force=force)
 
-    def tick(self):
-        """한 번 돈다. 반환: 처리한 봉 수"""
-        now = self.now()
-        try:
-            self.tg.poll(0)
-        except Exception as e:
-            self.log("warning", "텔레그램 수신 오류: %s" % e)
-        self.alerts.flush(now=now)
+    def _poll_one_symbol_quote(self, code, day, now):
         mk = self.cfg["market"]
+        n = 0
+        try:
+            raw = self.client.minute_bars(code)
+            n += self.process(code, raw, day)
+            with self._lock:
+                self.errors = 0
+                self._last_quote_ok_at = self.now().isoformat(timespec="seconds")
+                self._last_quote_error = None
+        except KiwoomError as e:
+            with self._lock:
+                self.errors += 1
+                err_cnt = self.errors
+                self._last_quote_error = str(e)
+            self.log("error" if err_cnt >= 2 else "warning", "%s 처리 오류(%d회 연속): %s" % (code, err_cnt, e), code)
+            if err_cnt >= self.cfg["risk"]["max_consecutive_errors"]:
+                self.store.put("paused", "API 오류 %d회 연속" % err_cnt)
+                self.log("error", "API 오류 %d회 연속 -> 새 주문 멈춤" % err_cnt)
+        except LedgerError as e:
+            self.halt(code, "원장 오류: %s" % e)
+        except Exception as e:                  # 예상 못 한 오류: 그 종목을 멈추고 알린다(프로세스는 유지)
+            with self._lock:
+                self.errors += 1
+                self._last_quote_error = "%s: %s" % (type(e).__name__, e)
+            self.halt(code, "예상 못 한 오류 %s: %s" % (type(e).__name__, e))
+        # 다음 분 경계 + settle 초 뒤에 다시
+        nxt = (now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+               + timedelta(seconds=mk["bar_settle_s"]))
+        with self._lock:
+            self.next_poll[code] = nxt.timestamp()
+        return n
+
+    def tick_quotes(self, now=None, nonblocking_multi=False):
+        """시세 폴링 및 봉 판정 1회 실행. 반환: 처리한 봉 수."""
+        now = now or self.now()
+        self._quote_loop_epoch = now.timestamp()
+        self._quote_loop_at = now.isoformat(timespec="seconds")
+        self._quote_seq += 1
         mins = now.hour * 60 + now.minute
         day = now.date().isoformat()
-        n = 0
         lo, hi = self.window(day)
         if not lo <= mins < hi:
             if mins >= hi:
                 self.close_day(day)
-            if self.broker and (self.store.open_orders() or self.store.unapplied_orders()):
-                self.watch_orders()
             return 0
-        for code in self.traders:
-            if now.timestamp() < self.next_poll.get(code, 0):
-                continue
+
+        with self._lock:
+            due_codes = [code for code in self.traders if now.timestamp() >= self.next_poll.get(code, 0)]
+
+        if nonblocking_multi and len(due_codes) > 1 and self._quote_pool is not None:
+            for code in due_codes:
+                with self._quote_inflight_lock:
+                    if code in self._quote_inflight:
+                        continue
+                    self._quote_inflight.add(code)
+
+                def run_q(c=code):
+                    try:
+                        self._poll_one_symbol_quote(c, day, now)
+                    finally:
+                        with self._quote_inflight_lock:
+                            self._quote_inflight.discard(c)
+
+                self._quote_pool.submit(run_q)
+            return 0
+
+        n = 0
+        for code in due_codes:
+            n += self._poll_one_symbol_quote(code, day, now)
+        return n
+
+    def tick(self):
+        """한 번 돈다. 반환: 처리한 봉 수"""
+        now = self.now()
+        if self._tg_thread is None or not self._tg_thread.is_alive():
             try:
-                raw = self.client.minute_bars(code)
-                n += self.process(code, raw, day)
-                self.errors = 0
-            except KiwoomError as e:
-                self.errors += 1
-                self.log("error" if self.errors >= 2 else "warning", "%s 처리 오류(%d회 연속): %s" % (code, self.errors, e), code)
-                if self.errors >= self.cfg["risk"]["max_consecutive_errors"]:
-                    self.store.put("paused", "API 오류 %d회 연속" % self.errors)
-                    self.log("error", "API 오류 %d회 연속 -> 새 주문 멈춤" % self.errors)
-            except LedgerError as e:
-                self.halt(code, "원장 오류: %s" % e)
-            except Exception as e:                  # 예상 못 한 오류: 그 종목을 멈추고 알린다(프로세스는 유지)
-                self.errors += 1
-                self.halt(code, "예상 못 한 오류 %s: %s" % (type(e).__name__, e))
-            # 다음 분 경계 + settle 초 뒤에 다시
-            nxt = (now.replace(second=0, microsecond=0) + timedelta(minutes=1)
-                   + timedelta(seconds=mk["bar_settle_s"]))
-            self.next_poll[code] = nxt.timestamp()
-        if self.broker:
-            self.watch_orders()
+                self.tg.poll(0)
+                tg_now = self.now()
+                self._tg_poll_epoch = tg_now.timestamp()
+                self._tg_poll_at = tg_now.isoformat(timespec="seconds")
+                self._tg_poll_error = None
+            except Exception as e:
+                self._tg_poll_error = str(e)
+                self.log("warning", "텔레그램 수신 오류: %s" % e)
+        if not self.alerts.is_running():
+            self.alerts.flush(now=now)
+        n = self.tick_quotes(now=now)
+        if self.broker and not self.watcher.is_running():
+            mins = now.hour * 60 + now.minute
+            lo, hi = self.window(now.date().isoformat())
+            if lo <= mins < hi or self.store.open_orders() or self.store.unapplied_orders():
+                self.watch_orders()
         return n
 
     def close_day(self, day, only_code=None):
         with self._lock:
-            for code, t in self.traders.items():
-                if not t.day_open or (only_code is not None and code != only_code):
+            codes = list(self.traders) if only_code is None else ([only_code] if only_code in self.traders else [])
+        for code in codes:
+            halt_reason = None
+            info_msg = None
+            warn_msg = None
+            with self.symbol_lock(code):
+                t = self.traders[code]
+                if not t.day_open:
                     continue
                 if t.e.pending:
                     oid = self.link(code)
@@ -492,28 +605,40 @@ class Runner:
                         try:
                             res = self.broker.settle(oid, t.e.shares)
                         except KiwoomError as e:
-                            self.log("warning", "%s 장 마감 주문 정리 조회 실패: %s" % (code, e), code)
-                            continue
-                        if res[0] != DONE:
+                            warn_msg = "%s 장 마감 주문 정리 조회 실패: %s" % (code, e)
+                            res = None
+                        if res is None:
+                            pass
+                        elif res[0] != DONE:
                             if res[0] == HALT:
-                                self.halt(code, res[1])
-                            continue
-                        self.apply_order_result(code, oid, res[1], res[2], m=(t.last_m or 0) + 1)
+                                halt_reason = res[1]
+                        else:
+                            self.apply_order_result(code, oid, res[1], res[2], m=(t.last_m or 0) + 1)
                     else:
                         t.e.pending = None
-                t.end_day()
-                self.save(code, None)
-                self.log("info", "%s 장 마감 처리 %s: %d주 %d층" % (code, t.e.day, t.e.shares, len(t.e.stack)), code)
+                if warn_msg is None and halt_reason is None and not t.e.pending:
+                    t.end_day()
+                    self.save(code, None)
+                    info_msg = "%s 장 마감 처리 %s: %d주 %d층" % (code, t.e.day, t.e.shares, len(t.e.stack))
+            if warn_msg is not None:
+                self.log("warning", warn_msg, code)
+            if halt_reason is not None:
+                self.halt(code, halt_reason)
+            if info_msg is not None:
+                self.log("info", info_msg, code)
 
-    def _apply(self, code, m, qty, px):
+    def _apply(self, code, m, qty, px, emit_notify=True):
         t = self.traders[code]
         e = t.e
         r = t.apply_result(m, qty, px)
         if r:
             side, q, p, path = r
-            self.log("info", "체결 %s %s %d주 @%s (%s) → %d주 %d층" % (
-                code, "매수" if side == "B" else "매도", q, format(round(p, 2), ","), path, e.shares, len(e.stack)),
-                code, notify=True)
+            msg = "체결 %s %s %d주 @%s (%s) → %d주 %d층" % (
+                code, "매수" if side == "B" else "매도", q, format(round(p, 2), ","), path, e.shares, len(e.stack))
+            if emit_notify:
+                self.log("info", msg, code, notify=True)
+            return msg
+        return None
 
     def process(self, code, raw, today):
         t = self.traders[code]
@@ -540,7 +665,9 @@ class Runner:
         return k
 
     def step(self, code, bar, end, latest):
-        with self._lock:
+        deferred_logs = []
+        halt_reason = None
+        with self.symbol_lock(code):
             t = self.traders[code]
             e = t.e
             m = bar[0]
@@ -551,9 +678,9 @@ class Runner:
                     t.settle_sim(bar)
                     if len(e.fills) > before:
                         f = e.fills[-1]
-                        self.log("info", "체결(가정) %s %s %d주 @%s (%s) → %d주 %d층" % (
+                        deferred_logs.append(("info", "체결(가정) %s %s %d주 @%s (%s) → %d주 %d층" % (
                             code, "매수" if f[2] == "B" else "매도", f[4], format(int(f[5]), ","), f[3], e.shares,
-                            len(e.stack)), code, notify=True)
+                            len(e.stack)), code, True))
                 else:
                     oid = self.link(code)
                     res = self.broker.settle(oid, t.e.shares) if oid is not None else (DONE, 0, 0.0)   # 연결 없음 = 보내지 않은 주문
@@ -561,34 +688,50 @@ class Runner:
                         if oid is not None:
                             self.apply_order_result(code, oid, res[1], res[2], m=m)
                         else:
-                            self._apply(code, m, res[1], res[2])
+                            msg = self._apply(code, m, res[1], res[2], emit_notify=False)
+                            if msg:
+                                deferred_logs.append(("info", msg, code, True))
                             self.save(code, None)
                     else:
                         if res[0] == HALT:
-                            self.halt(code, res[1])
+                            halt_reason = res[1]
                         t.observe(bar)
                         self.save(code)
-                        return
-            # 2) 설정 변경 반영(미체결 없을 때)
-            if self.apply_queued(code):
-                pass
-            # 3) 판정
-            self.check_daily_loss(code, bar)
-            pend = t.decide(bar)
-            if not pend:
-                self.save(code, None)
-                return
-            if self.broker is None:
-                self.save(code, None)
-                return
-            reason = self.block_reason(code, latest)
-            oid, why = self.broker.prepare(code, pend, e.day, m, end, e.shares, reason)
-            self.save(code, oid)
-            if why:
-                if why.startswith("CONFLICT:"):
-                    self.halt(code, why[9:])
-                return
-            self.broker.send(oid)
+                        pend = None
+            if halt_reason is None and not e.pending:
+                # 2) 설정 변경 반영(미체결 없을 때)
+                self.apply_queued(code, on_log=lambda lv, msg, c, n: deferred_logs.append((lv, msg, c, n)))
+                # 3) 판정
+                self.check_daily_loss(code, bar, on_log=lambda lv, msg, c, n: deferred_logs.append((lv, msg, c, n)))
+                pend = t.decide(bar)
+                if not pend or self.broker is None:
+                    self.save(code, None)
+                    pend = None
+                else:
+                    reason = self.block_reason(code, latest)
+                    e_day = e.day
+                    own_qty = e.shares
+            else:
+                pend = None
+
+        for lv, msg, c, n in deferred_logs:
+            self.log(lv, msg, c, notify=n)
+        if halt_reason is not None:
+            self.halt(code, halt_reason)
+            return
+        if not pend:
+            return
+
+        # 네트워크 조회·주문 전송 중에는 종목 잠금을 풀고 브로커 내부에서 원자적으로 전이한다.
+        oid, why = self.broker.prepare(code, pend, e_day, m, end, own_qty, reason)
+        self.save(code, oid)
+        if why:
+            if why.startswith("CONFLICT:"):
+                self.halt(code, why[9:])
+            return
+        state = self.broker.send(oid)
+        if state in ("ACCEPTED", "UNKNOWN"):
+            self.watcher.wake()
 
     def block_reason(self, code, latest):
         if not latest:
@@ -604,7 +747,7 @@ class Runner:
             return "종목 중지: %s" % h
         return None
 
-    def check_daily_loss(self, code, bar):
+    def check_daily_loss(self, code, bar, on_log=None):
         day = self.traders[code].e.day
         key = "day_ref:" + day
         ref = self.store.get(key)
@@ -626,14 +769,150 @@ class Runner:
         lim = min(lims)
         if loss > lim and self.store.get("day_halt") != day:
             self.store.put("day_halt", day)
-            self.log("error", "일일 손실 한도 초과: 오늘 손실 %s > 한도 %s -> 오늘 새 주문 중단" % (fmt_won(loss), fmt_won(lim)),
-                     code)
+            msg = "일일 손실 한도 초과: 오늘 손실 %s > 한도 %s -> 오늘 새 주문 중단" % (fmt_won(loss), fmt_won(lim))
+            if on_log is not None:
+                on_log("error", msg, code, None)
+            else:
+                self.log("error", msg, code)
+
+    # ---------- 생존 신호(heartbeat) 및 백그라운드 실행 ----------
+    def heartbeat_payload(self, clean_shutdown=False):
+        now_dt = self.now()
+        self._hb_seq += 1
+        with self._lock:
+            q_errors = self.errors
+            q_last_ok = self._last_quote_ok_at
+            q_last_err = self._last_quote_error
+        try:
+            open_cnt = len(self.store.open_orders())
+            halts = self.halts()
+        except Exception:
+            open_cnt = None
+            halts = {}
+        return {
+            "pid": os.getpid(),
+            "mode": self.mode,
+            "at": now_dt.isoformat(timespec="seconds"),
+            "epoch": now_dt.timestamp(),
+            "seq": self._hb_seq,
+            "started_at": self._started_at,
+            "clean_shutdown": bool(clean_shutdown),
+            "watcher": self.watcher.liveness_snapshot(),
+            "quote_loop": {
+                "at": self._quote_loop_at,
+                "epoch": self._quote_loop_epoch,
+                "seq": self._quote_seq,
+                "errors": q_errors,
+                "last_ok_at": q_last_ok,
+                "last_error": q_last_err,
+            },
+            "alerts": self.alerts.liveness_snapshot(),
+            "telegram_poll": {
+                "alive": bool(self._tg_thread is not None and self._tg_thread.is_alive()),
+                "at": self._tg_poll_at,
+                "epoch": self._tg_poll_epoch,
+                "last_error": self._tg_poll_error,
+            },
+            "open_orders": open_cnt,
+            "halts": halts,
+        }
+
+    def write_heartbeat(self, clean_shutdown=False):
+        hb_path = C.resolve_heartbeat_path(self.cfg)
+        parent = os.path.dirname(hb_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        payload = self.heartbeat_payload(clean_shutdown=clean_shutdown)
+        fd, tmp = tempfile.mkstemp(prefix=".hb-", dir=parent or ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(payload, f, ensure_ascii=False)
+                f.write("\n")
+            os.replace(tmp, hb_path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        return hb_path
+
+    def _tg_loop(self):
+        while not self._stop_event.is_set():
+            try:
+                self.tg.poll(0)
+                tg_now = self.now()
+                self._tg_poll_epoch = tg_now.timestamp()
+                self._tg_poll_at = tg_now.isoformat(timespec="seconds")
+                self._tg_poll_error = None
+            except Exception as e:
+                self._tg_poll_error = str(e)
+                self.log("warning", "텔레그램 수신 오류: %s" % e)
+            self._stop_event.wait(1.0)
+
+    def _hb_loop(self):
+        interval = float(self.cfg["risk"].get("heartbeat_interval_s", 5))
+        while not self._stop_event.is_set():
+            try:
+                self.write_heartbeat(clean_shutdown=False)
+            except Exception as e:
+                log_.warning("heartbeat write error: %s: %s", type(e).__name__, e)
+            self._stop_event.wait(interval)
+
+    def _quote_loop(self):
+        while not self._stop_event.is_set():
+            try:
+                self.tick_quotes(nonblocking_multi=True)
+            except Exception as e:
+                log_.warning("quote loop error: %s: %s", type(e).__name__, e)
+            self._stop_event.wait(1.0)
+
+    def start_background(self, start_telegram=False, start_quotes=False):
+        self._stop_event.clear()
+        if self._quote_pool is None:
+            self._quote_pool = ThreadPoolExecutor(
+                max_workers=max(2, min(8, len(self.traders) + 1)), thread_name_prefix="v29-quote"
+            )
+        self.alerts.start()
+        self.watcher.start()
+        if self._hb_thread is None or not self._hb_thread.is_alive():
+            self._hb_thread = threading.Thread(target=self._hb_loop, name="v29-heartbeat", daemon=True)
+            self._hb_thread.start()
+        if start_telegram and (self._tg_thread is None or not self._tg_thread.is_alive()):
+            self._tg_thread = threading.Thread(target=self._tg_loop, name="v29-telegram", daemon=True)
+            self._tg_thread.start()
+        if start_quotes and (self._quote_thread is None or not self._quote_thread.is_alive()):
+            self._quote_thread = threading.Thread(target=self._quote_loop, name="v29-quotes", daemon=True)
+            self._quote_thread.start()
+
+    def stop(self, timeout=2.0):
+        self._stop_event.set()
+        self.watcher.stop(timeout=timeout)
+        self.alerts.stop(timeout=timeout)
+        for attr in ("_quote_thread", "_tg_thread", "_hb_thread"):
+            th = getattr(self, attr)
+            if th is not None and th.is_alive() and th is not threading.current_thread():
+                th.join(timeout=timeout)
+            setattr(self, attr, None)
+        pool = self._quote_pool
+        self._quote_pool = None
+        if pool is not None:
+            pool.shutdown(wait=False)
+        try:
+            self.write_heartbeat(clean_shutdown=True)
+        except Exception:
+            pass
 
     def run_forever(self):
         self.start()
-        while True:
-            self.tick()
-            self.sleep(1.0)
+        self.start_background(start_telegram=True, start_quotes=False)
+        try:
+            while not self._stop_event.is_set():
+                self.tick_quotes(nonblocking_multi=True)
+                if self.sleep is time.sleep:
+                    self._stop_event.wait(1.0)
+                else:
+                    self.sleep(1.0)
+        finally:
+            self.stop()
 
 
 def build_client(cfg, log):

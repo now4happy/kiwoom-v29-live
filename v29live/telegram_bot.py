@@ -104,41 +104,51 @@ class Telegram:
                 raise ValueError("empty Telegram HTTP response")
             return json.loads(raw)
 
-    def _call(self, method, payload, timeout=10):
-        self.last_error = None
+    def _call_with_error(self, method, payload, timeout=10):
         if not self.enabled:
-            self.last_error = "telegram disabled"
-            return None
+            err = "telegram disabled"
+            self.last_error = err
+            return None, err
         try:
-            return self._transport(method, payload, timeout)
+            res = self._transport(method, payload, timeout)
+            self.last_error = None
+            return res, None
         except Exception as e:           # 알림 실패가 매매를 멈추지 않게. 토큰이 든 URL 은 남기지 않는다
             code = getattr(e, "code", None)
-            self.last_error = "%s %s" % (type(e).__name__, code or e)
+            err = "%s %s" % (type(e).__name__, code or e)
+            self.last_error = err
             if method == "getUpdates" and code == 409:
                 self.poll_ok = False
                 self.log("error", "텔레그램 getUpdates 409 충돌: 같은 봇 토큰을 다른 프로그램이 쓰는 중. "
                                   "전용 토큰이 필요해 메뉴 수신을 끕니다(알림 전송은 계속)")
             else:
                 self.log("warning", "텔레그램 %s 실패: %s %s" % (method, type(e).__name__, code or ""))
-            return None
+            return None, err
+
+    def _call(self, method, payload, timeout=10):
+        res, _ = self._call_with_error(method, payload, timeout=timeout)
+        return res
 
     # ---------- 보내기 ----------
-    def send(self, text, inline=None, keyboard=False):
+    def _send_payload(self, text, inline=None, keyboard=False):
         p = {"chat_id": self.chat, "text": (self.prefix + text)[:4000]}
         if inline:
             p["reply_markup"] = {"inline_keyboard": inline}
         elif keyboard:
             p["reply_markup"] = REPLY_KEYBOARD
         self.log("info", "[TG] " + text.replace("\n", " | ")[:300])
-        return self._call("sendMessage", p)
+        return p
+
+    def send(self, text, inline=None, keyboard=False):
+        return self._call("sendMessage", self._send_payload(text, inline=inline, keyboard=keyboard))
 
     def send_verified(self, text, inline=None, keyboard=False):
         """전송 결과까지 검증한다. -> (ok, message_id, error)"""
         if not self.enabled:
             return False, None, "telegram disabled"
-        res = self.send(text, inline=inline, keyboard=keyboard)
+        res, err = self._call_with_error("sendMessage", self._send_payload(text, inline=inline, keyboard=keyboard))
         if res is None:
-            return False, None, self.last_error or "telegram transport failed"
+            return False, None, err or "telegram transport failed"
         return verify_tg_response(res)
 
     def panel_buttons(self):
@@ -200,8 +210,9 @@ class Telegram:
             self.on_text(str(msg.get("text") or ""), str(chat), user, u["update_id"])
 
     def _wait(self, chat, user, code, field):
-        self.s.con.execute("insert or replace into tg_wait(chat,user,code,field,expires) values(?,?,?,?,?)",
-                           (chat, str(user), code, field, self.clock() + self.cfg["input_timeout_s"]))
+        with self.s._lock:
+            self.s.con.execute("insert or replace into tg_wait(chat,user,code,field,expires) values(?,?,?,?,?)",
+                               (chat, str(user), code, field, self.clock() + self.cfg["input_timeout_s"]))
 
     def on_button(self, data, chat, user, uid):
         h = self.handlers
@@ -260,17 +271,20 @@ class Telegram:
         if t == KB_UPDATE:
             return self.send(h.system_info())
         if t == "/cancel":
-            self.s.con.execute("delete from tg_wait where chat=? and user=?", (chat, str(user)))
+            with self.s._lock:
+                self.s.con.execute("delete from tg_wait where chat=? and user=?", (chat, str(user)))
             return self.send("입력을 취소했습니다.")
-        row = self.s.con.execute("select code, field, expires from tg_wait where chat=? and user=?",
-                                 (chat, str(user))).fetchone()
+        with self.s._lock:
+            row = self.s.con.execute("select code, field, expires from tg_wait where chat=? and user=?",
+                                     (chat, str(user))).fetchone()
         if not row:
             if re.fullmatch(r"[\d,.%원 ]+", t):
                 self.send("버튼을 먼저 누르지 않은 숫자는 받지 않습니다(오입력 방지). ⚙️ 전술 제어반에서 바꿀 값을 고르세요.")
             return
         code, field, expires = row
         if self.clock() > expires:
-            self.s.con.execute("delete from tg_wait where chat=? and user=?", (chat, str(user)))
+            with self.s._lock:
+                self.s.con.execute("delete from tg_wait where chat=? and user=?", (chat, str(user)))
             return self.send("5분이 지나 입력을 받지 않았습니다. 버튼을 다시 누르세요.")
         if field == "add":
             spec = parse_new_symbol(t)
@@ -282,7 +296,8 @@ class Telegram:
                 return self.send("범위 밖: %s. 다시 입력하세요." % e)
             err = h.check_new_symbol(spec)
             if err:
-                self.s.con.execute("delete from tg_wait where chat=? and user=?", (chat, str(user)))
+                with self.s._lock:
+                    self.s.con.execute("delete from tg_wait where chat=? and user=?", (chat, str(user)))
                 return self.send("추가할 수 없습니다: %s" % err)
             return self._confirm(chat, user, spec["code"], "add", None, spec,
                                  "확인: 종목 추가 %s · 시드 %s · %s · %s · 코어 비율 19%%\n다음 재시작 때 매매 시작." % (
@@ -305,12 +320,13 @@ class Telegram:
                           code, FIELDS[field], fmt_value(field, cur), fmt_value(field, v), fmt_won(seed * 0.6 * ratio)))
 
     def _confirm(self, chat, user, code, field, old, new, text):
-        self.s.con.execute("delete from tg_wait where chat=? and user=?", (chat, str(user)))
         nonce = secrets.token_hex(6)
-        self.s.con.execute("insert into tg_confirm(nonce,chat,user,code,field,old,new,expires,state)"
-                           " values(?,?,?,?,?,?,?,?,'WAIT')",
-                           (nonce, chat, str(user), code, field, json.dumps(old), json.dumps(new),
-                            self.clock() + self.cfg["confirm_timeout_s"]))
+        with self.s.tx() as con:
+            con.execute("delete from tg_wait where chat=? and user=?", (chat, str(user)))
+            con.execute("insert into tg_confirm(nonce,chat,user,code,field,old,new,expires,state)"
+                        " values(?,?,?,?,?,?,?,?,'WAIT')",
+                        (nonce, chat, str(user), code, field, json.dumps(old), json.dumps(new),
+                         self.clock() + self.cfg["confirm_timeout_s"]))
         self.send(text + "\n%d초 안에 눌러 주세요." % self.cfg["confirm_timeout_s"],
                   inline=[[{"text": "✅ 적용", "callback_data": "ok:" + nonce},
                            {"text": "❌ 취소", "callback_data": "no:" + nonce}]])

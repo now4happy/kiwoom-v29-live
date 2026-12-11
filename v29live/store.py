@@ -25,7 +25,8 @@ create table if not exists alerts (
   id integer primary key, created_at text not null, code text, level text not null, dedup_key text,
   msg text not null, status text not null default 'PENDING', attempts integer not null default 0,
   last_attempt_at text, next_retry_at text, delivered_at text, message_id text, last_error text,
-  fallback_sent_at text, fallback_status text);
+  fallback_sent_at text, fallback_status text, critical integer not null default 0,
+  keyboard integer not null default 0);
 """
 OPEN_STATES = ("SENDING", "ACCEPTED", "UNKNOWN", "CANCELING", "HALT")
 ORDER_MIGRATIONS = (
@@ -37,6 +38,10 @@ ORDER_MIGRATIONS = (
     ("applied_at", "text"),
     ("query_fail_since", "text"),
     ("query_fail_count", "integer default 0"),
+)
+ALERT_MIGRATIONS = (
+    ("critical", "integer not null default 0"),
+    ("keyboard", "integer not null default 0"),
 )
 
 
@@ -54,6 +59,10 @@ class Store:
         for col, col_type in ORDER_MIGRATIONS:
             if col not in columns:
                 self.con.execute("alter table orders add column %s %s" % (col, col_type))
+        alert_columns = {row[1] for row in self.con.execute("pragma table_info(alerts)")}
+        for col, col_type in ALERT_MIGRATIONS:
+            if col not in alert_columns:
+                self.con.execute("alter table alerts add column %s %s" % (col, col_type))
 
     def close(self):
         with self._lock:
@@ -93,6 +102,16 @@ class Store:
             cursor = self.con.execute(
                 "update orders set submitted_at=? where id=? and state='SENDING' and submitted_at is null",
                 (at, oid))
+            return cursor.rowcount == 1
+
+    def finish_sending(self, oid, state, ord_no=None, note=None, watch_deadline_at=None):
+        """Atomically transition SENDING -> ACCEPTED/REJECTED/UNKNOWN if still SENDING."""
+        with self.tx():
+            cursor = self.con.execute(
+                "update orders set state=?, ord_no=coalesce(?, ord_no), note=coalesce(?, note), "
+                "watch_deadline_at=coalesce(?, watch_deadline_at) "
+                "where id=? and state='SENDING'",
+                (state, ord_no, note, watch_deadline_at, oid))
             return cursor.rowcount == 1
 
     def claim_cancel(self, oid, at, deadline_at=None):
@@ -176,11 +195,12 @@ class Store:
             return {str(r[0]).lstrip("0") for r in self.con.execute("select ord_no from orders where ord_no is not null")}
 
     # alerts outbox
-    def add_alert(self, at, code, level, msg, dedup_key=None):
+    def add_alert(self, at, code, level, msg, dedup_key=None, critical=False, keyboard=False):
         with self._lock:
             return self.con.execute(
-                "insert into alerts(created_at,code,level,dedup_key,msg,status) values(?,?,?,?,?,'PENDING')",
-                (at, code, level, dedup_key, msg)).lastrowid
+                "insert into alerts(created_at,code,level,dedup_key,msg,status,critical,keyboard) "
+                "values(?,?,?,?,?,'PENDING',?,?)",
+                (at, code, level, dedup_key, msg, int(bool(critical)), int(bool(keyboard)))).lastrowid
 
     def get_alert(self, aid):
         with self._lock:

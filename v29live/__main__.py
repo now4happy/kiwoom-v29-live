@@ -12,13 +12,16 @@ from .lock import AlreadyRunning, SingleInstance
 
 def check(cfg):
     from .trader import Trader, make_cfg
-    print("mode=%s quote_env=%s db=%s" % (cfg["mode"], cfg["quote_env"], cfg["db_path"]))
+    print("mode=%s quote_env=%s db=%s heartbeat=%s" % (
+        cfg["mode"], cfg["quote_env"], cfg["db_path"], C.resolve_heartbeat_path(cfg)))
     for s in cfg["symbols"]:
         t = Trader(make_cfg(s))
         e = t.e
         print("%s seed=%s core_ratio=%.2f%% 코어=%s 현금=%s 1층=%s f_lock=%s" % (
             s["code"], format(int(e.c.seed), ","), e.c.ratio * 100, format(int(e.core), ","),
             format(int(e.reserve), ","), format(int(e.budget), ","), e.c.f_lock))
+    for w in C.alert_warnings(cfg):
+        print("WARNING: %s" % w)
     return 0
 
 
@@ -27,6 +30,8 @@ def main(argv=None):
     ap.add_argument("--config", required=True)
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--clear-halt", metavar="CODE")
+    ap.add_argument("--watchdog", action="store_true")
+    ap.add_argument("--watchdog-once", action="store_true")
     a = ap.parse_args(argv)
     try:
         cfg = C.load(a.config)
@@ -35,6 +40,10 @@ def main(argv=None):
         return 2
     if a.check:
         return check(cfg)
+    if a.watchdog or a.watchdog_once:
+        from .watchdog import main as watchdog_main
+        wd_args = ["--config", a.config] + (["--once"] if a.watchdog_once else [])
+        return watchdog_main(wd_args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(), logging.FileHandler(cfg["log_path"], encoding="utf-8")])
     try:

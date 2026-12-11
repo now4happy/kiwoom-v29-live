@@ -16,6 +16,7 @@
   "db_synchronous": "FULL",
   "lock_path": "/var/lib/kiwoom-v29-live/v29live.lock",
   "log_path": "/var/lib/kiwoom-v29-live/v29live.log",
+  "heartbeat_path": "/var/lib/kiwoom-v29-live/v29live.heartbeat.json",
   "market": {
     "start": "08:58",
     "end": "15:40",
@@ -41,7 +42,11 @@
     "alert_retry_interval_s": 30,
     "alert_failure_escalate_count": 3,
     "alert_fallback_webhook": "",
-    "alert_fallback_log_path": ""
+    "alert_fallback_log_path": "",
+    "heartbeat_interval_s": 5,
+    "heartbeat_stale_s": 30,
+    "watchdog_poll_s": 10,
+    "watchdog_alert_cooldown_s": 120
   },
   "exclude_symbols": [],
   "telegram": {

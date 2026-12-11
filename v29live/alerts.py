@@ -2,6 +2,8 @@
 import json
 import logging
 import os
+import threading
+import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -19,6 +21,105 @@ def _parse_ts(value):
         return None
 
 
+def post_webhook(url, payload, transport=None, timeout=5):
+    """Send JSON payload to fallback webhook and verify actual HTTP/JSON acceptance. -> None or error string."""
+    try:
+        if transport is not None:
+            res = transport(url, payload)
+            if isinstance(res, dict) and res.get("ok") is False:
+                return "webhook:ok=false"
+            return None
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read(65536).decode("utf-8", errors="replace").strip()
+            if not (200 <= status < 300):
+                return "webhook:HTTP%s" % status
+            if body:
+                try:
+                    parsed = json.loads(body)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict) and parsed.get("ok") is False:
+                    return "webhook:ok=false"
+            return None
+    except Exception as e:
+        return "webhook:%s" % type(e).__name__
+
+
+def deliver_fallback_channels(
+    payload,
+    fallback_webhook="",
+    fallback_log_path="",
+    fallback_transport=None,
+    fallback_sink=None,
+    logger=None,
+):
+    """Deliver fallback alert and distinguish true external user delivery from local logging.
+
+    Returns (status_str, ext_delivered_bool, errors_list):
+    - "SENT": external user channel (webhook and/or sink) succeeded with no errors.
+    - "PARTIAL:...": external channel succeeded, another channel (e.g. local file) failed.
+    - "LOGGED_ONLY": only local file / logger recorded the alert (NO external delivery configured).
+    - "UNCONFIGURED": neither external webhook/sink nor fallback log file is configured.
+    - "ERROR:...": configured channel(s) failed and no external channel delivered.
+    """
+    log = logger or alert_log_
+    prefix = "[ALERT-ESCALATION]" if payload.get("escalated") else "[ALERT-FALLBACK]"
+    log.critical(
+        "%s tg_err=%s fail_streak=%s outage=%.0fs code=%s msg=%s",
+        prefix,
+        payload.get("error"),
+        payload.get("consecutive_failures", 0),
+        float(payload.get("outage_duration_s") or 0.0),
+        payload.get("code") or "-",
+        str(payload.get("msg") or "").replace("\n", " | ")[:300],
+    )
+    errors = []
+    ext_ok = False
+    file_ok = False
+
+    if fallback_sink is not None:
+        try:
+            fallback_sink(payload)
+            ext_ok = True
+        except Exception as e:
+            errors.append("sink:%s" % type(e).__name__)
+
+    if fallback_log_path:
+        try:
+            parent = os.path.dirname(os.path.abspath(fallback_log_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(fallback_log_path, "a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            file_ok = True
+        except Exception as e:
+            errors.append("file:%s" % type(e).__name__)
+
+    if fallback_webhook:
+        err = post_webhook(fallback_webhook, payload, transport=fallback_transport, timeout=5)
+        if err:
+            errors.append(err)
+        else:
+            ext_ok = True
+
+    if errors:
+        status = ("PARTIAL:" if ext_ok else "ERROR:") + ",".join(errors)
+    elif ext_ok:
+        status = "SENT"
+    elif file_ok:
+        status = "LOGGED_ONLY"
+    else:
+        status = "UNCONFIGURED"
+    return status, ext_ok, errors
+
+
 class AlertDispatcher:
     def __init__(self, tg, store, cfg, now, fallback_transport=None, fallback_sink=None):
         self.tg = tg
@@ -33,9 +134,15 @@ class AlertDispatcher:
         self.query_failure_alert_s = float(r.get("query_failure_alert_s", 60))
         self.fallback_webhook = str(r.get("alert_fallback_webhook") or "").strip()
         self.fallback_log_path = str(r.get("alert_fallback_log_path") or "").strip()
+        self._deliver_lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread = None
+        self._last_loop_epoch = None
+        self._last_loop_at = None
 
     def _has_external_fallback(self):
-        return bool(self.fallback_webhook or self.fallback_log_path or self.fallback_transport or self.fallback_sink)
+        return bool(self.fallback_webhook or self.fallback_sink)
 
     def _stats(self):
         return dict(self.s.get("alert_stats") or {
@@ -46,24 +153,117 @@ class AlertDispatcher:
             "last_delivered_at": None,
             "last_error": None,
             "escalated": False,
+            "fallback_configured": self._has_external_fallback(),
+            "last_fallback_status": None,
+            "last_fallback_delivered": False,
+            "last_fallback_delivered_at": None,
         })
+
+    # ---------- 비동기 아웃박스 스레드 ----------
+    def is_running(self):
+        return bool(self._thread is not None and self._thread.is_alive() and not self._stop.is_set())
+
+    def start(self):
+        if self.is_running():
+            return
+        self._stop.clear()
+        self._wake.clear()
+        self._record_beat()
+        self._thread = threading.Thread(target=self._run_loop, name="v29-alerts", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout=2.0):
+        self._stop.set()
+        self._wake.set()
+        th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=timeout)
+        self._thread = None
+
+    def wake(self):
+        self._wake.set()
+
+    def _record_beat(self):
+        now_dt = self.now()
+        self._last_loop_epoch = now_dt.timestamp()
+        self._last_loop_at = now_dt.isoformat(timespec="seconds")
+
+    def _run_loop(self):
+        interval = min(5.0, max(0.25, self.retry_interval_s / 2.0 if self.retry_interval_s > 0 else 1.0))
+        while not self._stop.is_set():
+            self._record_beat()
+            try:
+                self.flush()
+            except Exception as e:
+                alert_log_.warning("alert worker flush error: %s: %s", type(e).__name__, e)
+            self._wake.wait(interval)
+            self._wake.clear()
+
+    def liveness_snapshot(self):
+        st = self.status_summary()
+        return {
+            "alive": self.is_running(),
+            "at": self._last_loop_at,
+            "epoch": self._last_loop_epoch,
+            "pending_count": st["pending_count"],
+            "consecutive_failures": int(st.get("consecutive_failures") or 0),
+            "last_delivered_at": st.get("last_delivered_at"),
+            "last_error": st.get("last_error"),
+            "escalated": bool(st.get("escalated")),
+            "fallback_configured": bool(st.get("fallback_configured")),
+            "last_fallback_status": st.get("last_fallback_status"),
+            "last_fallback_delivered": bool(st.get("last_fallback_delivered")),
+        }
+
+    # ---------- 적재 / 전달 ----------
+    def enqueue(self, level, msg, code=None, critical=False, dedup_key=None, keyboard=False):
+        """Non-blocking outbox enqueue; wakes alert thread without waiting on HTTP I/O."""
+        now = self.now()
+        at = now.isoformat(timespec="seconds")
+        aid = self.s.add_alert(
+            at, code, level, msg, dedup_key=dedup_key, critical=critical, keyboard=keyboard
+        )
+        self._wake.set()
+        return aid
+
+    def enqueue_or_dispatch(self, level, msg, code=None, critical=False, dedup_key=None, keyboard=False):
+        if self.is_running():
+            return self.enqueue(
+                level, msg, code=code, critical=critical, dedup_key=dedup_key, keyboard=keyboard
+            )
+        return self.dispatch(
+            level, msg, code=code, critical=critical, dedup_key=dedup_key, keyboard=keyboard
+        )
 
     def dispatch(self, level, msg, code=None, critical=False, dedup_key=None, keyboard=False):
         now = self.now()
         at = now.isoformat(timespec="seconds")
-        aid = self.s.add_alert(at, code, level, msg, dedup_key=dedup_key)
-        row = self.s.get_alert(aid)
-        return self._deliver(row, critical=critical, keyboard=keyboard, now=now)
+        aid = self.s.add_alert(
+            at, code, level, msg, dedup_key=dedup_key, critical=critical, keyboard=keyboard
+        )
+        with self._deliver_lock:
+            row = self.s.get_alert(aid)
+            if not row or row["status"] == "SENT":
+                return True
+            return self._deliver(row, critical=critical, keyboard=keyboard, now=now)
 
     def flush(self, now=None, limit=10):
-        now = now or self.now()
-        now_iso = now.isoformat(timespec="seconds")
-        rows = self.s.pending_alerts(now_iso, limit=limit)
-        sent = 0
-        for row in rows:
-            if self._deliver(row, critical=(row["level"] == "error"), now=now):
-                sent += 1
-        return sent
+        with self._deliver_lock:
+            now_dt = now or self.now()
+            now_iso = now_dt.isoformat(timespec="seconds")
+            rows = self.s.pending_alerts(now_iso, limit=limit)
+            sent = 0
+            for row in rows:
+                if self._stop.is_set() and self._thread is threading.current_thread():
+                    break
+                if self._deliver(
+                    row,
+                    critical=bool(row.get("critical") or row["level"] == "error"),
+                    keyboard=bool(row.get("keyboard")),
+                    now=now_dt,
+                ):
+                    sent += 1
+            return sent
 
     def _deliver(self, row, critical=False, keyboard=False, now=None):
         now = now or self.now()
@@ -90,20 +290,11 @@ class AlertDispatcher:
             st["last_delivered_at"] = at
             st["last_error"] = None
             st["escalated"] = False
+            st["fallback_configured"] = self._has_external_fallback()
             self.s.put("alert_stats", st)
             return True
 
         has_ext = self._has_external_fallback()
-        if not self.tg.enabled and not has_ext:
-            self.s.update_alert(
-                row["id"],
-                status="NO_CHANNEL",
-                attempts=attempts,
-                last_attempt_at=at,
-                last_error=err,
-            )
-            return False
-
         st = self._stats()
         st["total_failures"] = int(st.get("total_failures") or 0) + 1
         st["consecutive_failures"] = int(st.get("consecutive_failures") or 0) + 1
@@ -120,7 +311,21 @@ class AlertDispatcher:
             or duration_s >= self.query_failure_alert_s
         )
         st["escalated"] = escalated
-        self.s.put("alert_stats", st)
+        st["fallback_configured"] = has_ext
+
+        if not self.tg.enabled and not has_ext:
+            self.s.update_alert(
+                row["id"],
+                status="NO_CHANNEL",
+                attempts=attempts,
+                last_attempt_at=at,
+                last_error=err,
+            )
+            fb_status, ext_delivered = self._send_fallback(row, st, duration_s, escalated, at)
+            st["last_fallback_status"] = fb_status
+            st["last_fallback_delivered"] = ext_delivered
+            self.s.put("alert_stats", st)
+            return False
 
         next_retry = (now + timedelta(seconds=self.retry_interval_s)).isoformat(timespec="seconds")
         self.s.update_alert(
@@ -131,7 +336,12 @@ class AlertDispatcher:
             next_retry_at=next_retry,
             last_error=err,
         )
-        self._send_fallback(row, st, duration_s, escalated, at)
+        fb_status, ext_delivered = self._send_fallback(row, st, duration_s, escalated, at)
+        st["last_fallback_status"] = fb_status
+        st["last_fallback_delivered"] = ext_delivered
+        if ext_delivered:
+            st["last_fallback_delivered_at"] = at
+        self.s.put("alert_stats", st)
         return False
 
     def _send_fallback(self, row, stats, duration_s, escalated, at):
@@ -147,49 +357,20 @@ class AlertDispatcher:
             "outage_duration_s": round(duration_s, 1),
             "escalated": escalated,
         }
-        prefix = "[ALERT-ESCALATION]" if escalated else "[ALERT-FALLBACK]"
-        alert_log_.critical(
-            "%s tg_err=%s fail_streak=%s outage=%.0fs code=%s msg=%s",
-            prefix,
-            payload["error"],
-            payload["consecutive_failures"],
-            duration_s,
-            row["code"] or "-",
-            row["msg"].replace("\n", " | ")[:300],
+        fb_status, ext_delivered, _ = deliver_fallback_channels(
+            payload,
+            fallback_webhook=self.fallback_webhook,
+            fallback_log_path=self.fallback_log_path,
+            fallback_transport=self.fallback_transport,
+            fallback_sink=self.fallback_sink,
+            logger=alert_log_,
         )
-        errors = []
-        if self.fallback_sink is not None:
-            try:
-                self.fallback_sink(payload)
-            except Exception as e:
-                errors.append("sink:%s" % type(e).__name__)
-        if self.fallback_log_path:
-            try:
-                parent = os.path.dirname(os.path.abspath(self.fallback_log_path))
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                with open(self.fallback_log_path, "a", encoding="utf-8", newline="\n") as f:
-                    f.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            except Exception as e:
-                errors.append("file:%s" % type(e).__name__)
-        if self.fallback_webhook:
-            try:
-                if self.fallback_transport is not None:
-                    self.fallback_transport(self.fallback_webhook, payload)
-                else:
-                    req = urllib.request.Request(
-                        self.fallback_webhook,
-                        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=5) as resp:
-                        if getattr(resp, "status", 200) >= 400:
-                            errors.append("webhook:HTTP%s" % resp.status)
-            except Exception as e:
-                errors.append("webhook:%s" % type(e).__name__)
-        fb_status = "ERROR:" + ",".join(errors) if errors else "SENT"
-        self.s.update_alert(row["id"], fallback_sent_at=at, fallback_status=fb_status)
+        self.s.update_alert(
+            row["id"],
+            fallback_sent_at=at if ext_delivered else None,
+            fallback_status=fb_status,
+        )
+        return fb_status, ext_delivered
 
     def status_summary(self):
         st = self._stats()
@@ -198,4 +379,8 @@ class AlertDispatcher:
                 "select count(*) from alerts where status in ('PENDING','FAILED')"
             ).fetchone()[0]
         st["pending_count"] = int(pending)
+        st["has_telegram"] = bool(self.tg.enabled)
+        st["has_external_fallback"] = self._has_external_fallback()
+        st["has_fallback_log"] = bool(self.fallback_log_path)
+        st["fallback_configured"] = self._has_external_fallback()
         return st

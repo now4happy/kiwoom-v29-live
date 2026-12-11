@@ -8,6 +8,7 @@
 import json
 import re
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -152,6 +153,8 @@ class Client:
         self.token, self.token_exp = None, 0.0
         self.token_issues = 0
         self._last_call = 0.0
+        self._rate_lock = threading.Lock()
+        self._token_lock = threading.Lock()
         self.log = log or (lambda *a: None)
 
     # ---- 전송 ----
@@ -163,32 +166,47 @@ class Client:
             return json.loads(r.read().decode("utf-8")), {k.lower(): v for k, v in r.headers.items()}
 
     def _send(self, path, body, headers):
-        gap = self._clock() - self._last_call
-        if gap < self.call_gap:
-            self._sleep(self.call_gap - gap)
+        wait = 0.0
+        with self._rate_lock:
+            now = self._clock()
+            gap = now - self._last_call
+            if self.call_gap > 0 and gap < self.call_gap:
+                wait = self.call_gap - gap
+                self._last_call = now + wait
+            else:
+                self._last_call = now
+        if wait > 0:
+            self._sleep(wait)
         try:
             return self._transport(self.base + path, body, dict(headers, **{"User-Agent": USER_AGENT}), self.timeout)
         finally:
-            self._last_call = self._clock()
+            with self._rate_lock:
+                self._last_call = max(self._last_call, self._clock())
 
     # ---- 토큰 ----
-    def ensure_token(self, force=False):
+    def ensure_token(self, force=False, failed_token=None):
         if not force and self.token and self._clock() < self.token_exp - self.refresh_before:
-            return
-        appkey, secret = self._keys()
-        data, _ = self._send(TOKEN_PATH, {"grant_type": "client_credentials", "appkey": appkey,
-                                          "secretkey": secret}, {"api-id": "au10001"})
-        tok = data.get("token")
-        if not tok:
-            raise KiwoomError("토큰 발급 실패: return_code=%s %s" % (data.get("return_code"), data.get("return_msg")))
-        self.token = tok
-        self.token_issues += 1
-        exp = str(data.get("expires_dt") or "")
-        try:
-            self.token_exp = datetime.strptime(exp, "%Y%m%d%H%M%S").replace(tzinfo=KST).timestamp()
-        except ValueError:
-            self.token_exp = self._clock() + 3600       # 만료시각을 못 읽으면 1시간 뒤 재발급
-        self.log("토큰 발급 (%s, 만료 %s)" % (self.env, exp or "미상"))
+            return self.token
+        with self._token_lock:
+            if not force and self.token and self._clock() < self.token_exp - self.refresh_before:
+                return self.token
+            if force and failed_token is not None and self.token and self.token != failed_token:
+                return self.token
+            appkey, secret = self._keys()
+            data, _ = self._send(TOKEN_PATH, {"grant_type": "client_credentials", "appkey": appkey,
+                                              "secretkey": secret}, {"api-id": "au10001"})
+            tok = data.get("token")
+            if not tok:
+                raise KiwoomError("토큰 발급 실패: return_code=%s %s" % (data.get("return_code"), data.get("return_msg")))
+            self.token = tok
+            self.token_issues += 1
+            exp = str(data.get("expires_dt") or "")
+            try:
+                self.token_exp = datetime.strptime(exp, "%Y%m%d%H%M%S").replace(tzinfo=KST).timestamp()
+            except ValueError:
+                self.token_exp = self._clock() + 3600       # 만료시각을 못 읽으면 1시간 뒤 재발급
+            self.log("토큰 발급 (%s, 만료 %s)" % (self.env, exp or "미상"))
+            return self.token
 
     @staticmethod
     def _token_error(data):
@@ -202,8 +220,8 @@ class Client:
         last = None
         renewed = False
         for i in range(self.retries):
-            self.ensure_token()
-            headers = {"authorization": "Bearer " + self.token, "api-id": api_id, **(extra or {})}
+            tok = self.ensure_token()
+            headers = {"authorization": "Bearer " + tok, "api-id": api_id, **(extra or {})}
             try:
                 data, h = self._send(APIS[api_id], body, headers)
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as e:
@@ -214,7 +232,7 @@ class Client:
                 return data, h
             if self._token_error(data) and not renewed:
                 renewed = True
-                self.ensure_token(force=True)
+                self.ensure_token(force=True, failed_token=tok)
                 continue
             raise KiwoomError("%s 실패: %s %s" % (api_id, data.get("return_code"), data.get("return_msg")))
         raise KiwoomError("%s 조회 %d회 실패: %s" % (api_id, self.retries, last))
@@ -294,8 +312,8 @@ class Client:
 
     # ---- 주문(재시도 없음) ----
     def _order(self, api_id, body):
-        self.ensure_token()
-        headers = {"authorization": "Bearer " + self.token, "api-id": api_id}
+        tok = self.ensure_token()
+        headers = {"authorization": "Bearer " + tok, "api-id": api_id}
         try:
             data, _ = self._send(APIS[api_id], body, headers)
         except urllib.error.HTTPError as e:
