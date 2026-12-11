@@ -304,3 +304,22 @@ OK (skipped=1)
 
 - `python -X utf8 -m unittest discover -q`와 `python -X utf8 -m pytest -q`에서 각각 74개 시험을 통과했습니다. 기본 실행에서 건너뛴 실제 데이터 재현 시험 1개는 로컬 CSV와 기준 체결 CSV를 지정해 별도로 실행했고 통과했습니다.
 - 추적 Python 파일 21개를 `ast.parse(..., feature_version=(3, 10))`로 검사했습니다. 전체 추적 파일에 대한 `detect-secrets` 결과는 0건이었습니다. 엔진 회귀 시험의 기존 SHA-256 체크섬은 고정 공개 체크섬으로 확인해 해당 줄에만 예외를 표시했습니다.
+
+## GCP Python 3.10.12 재실행 (커밋 `826ca281`)
+
+§6에 남아 있던 GCP Python 3.10.12 재실행 대기 항목은 아래 결과로 해소됐습니다. §6의 기존 기준 수치는 당시 기록이므로 그대로 둡니다.
+
+- 호스트·환경: Muse가 Muse VM SSH 키로 접속한 UTC 시간대 GCP 호스트 `instance-20260422-022344`, Python `3.10.12`.
+- 저장소·커밋: `/home/hatch/kiwoom-v29-live`, 커밋 `826ca281940d6111689dc0f01ac93856bed1236e`.
+- 가짜 전송(`FakeKiwoom`)만 사용했습니다. 실제 키움 API 호출 0회, 실제 주문 0건.
+
+```sh
+python3.10 -X utf8 -m unittest -v v29live.tests.test_safety.Client_
+# Ran 7 tests … OK
+python3.10 -X utf8 -m unittest discover -s v29live/tests -t .
+# Ran 75 tests … OK (skipped=1)
+```
+
+- `Client_` 7개 시험이 모두 통과했습니다. UTC 호스트에서도 `expires_dt`를 KST(UTC+09:00)로 해석하는 토큰 만료 처리가 정상임을 확인했습니다.
+- 전체 시험은 75개 실행, 74개 통과, 1개 건너뜀입니다. 건너뛴 시험은 원본 시세·기준 체결 CSV(`V29_REPRO_CSV`)가 있어야 실행되는 `v29live.tests.test_engine_repro.RealDataRepro.test_475050_fills_byte_identical`입니다.
+- 같은 커밋을 Windows Python 3.12에서 같은 `discover` 명령으로 실행했을 때도 `Ran 75 tests`, `OK (skipped=1)`로 개수가 일치했습니다.
