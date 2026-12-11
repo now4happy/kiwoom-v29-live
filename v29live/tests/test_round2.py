@@ -20,8 +20,7 @@ class Round2(unittest.TestCase):
         self.bars = {CODE: list(BARS), OTHER: BARS}
         self.runner, self.fake, self.clock = self.start_runner()
 
-    def start_runner(self, fake=None, start=START, multisymbol=False):
-        options = {}
+    def start_runner(self, fake=None, start=START, multisymbol=False, **options):
         if multisymbol:
             options["symbols"] = [dict(code=c, seed=1_000_000, core_ratio=0.19, etf=True, market="KOSPI")
                                   for c in (CODE, OTHER)]
@@ -124,6 +123,9 @@ class Round2(unittest.TestCase):
         self.assertEqual(self.runner.traders[CODE].e.day, DAY)
 
     def test_unknown_order_halt_survives_restart_and_reconciles_late_evidence(self):
+        # Opt-in regression: late evidence is linked only with risk.unknown_order_link="sole_candidate".
+        self.runner.store.close()
+        self.runner, self.fake, self.clock = self.start_runner(risk=dict(H.SOLE_CANDIDATE))
         self.fake.timeout_after_accept = 1
         self.runner.tick()
         oid = self.runner.link(CODE)
@@ -132,7 +134,8 @@ class Round2(unittest.TestCase):
         self.assert_pending(oid, "HALT")
         self.assertIn(CODE, self.runner.halts())
         self.runner.store.close()
-        self.runner, _, self.clock = self.start_runner(self.fake, self.clock() + timedelta(minutes=1))
+        self.runner, _, self.clock = self.start_runner(self.fake, self.clock() + timedelta(minutes=1),
+                                                       risk=dict(H.SOLE_CANDIDATE))
         self.runner.tick()
         self.assert_pending(oid, "HALT")
         self.assertIn(CODE, self.runner.halts())

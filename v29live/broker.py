@@ -223,7 +223,7 @@ class Broker:
                     reason = "응답 불명 주문의 식별 정보 불일치·누락 또는 외부 주문 중복"
                     self.s.update_order(oid, state="HALT", note=RECOVERY_CONFLICT + reason)
                     return HALT, reason
-                if cand and self.cfg["risk"].get("unknown_order_link", "sole_candidate") == "halt":
+                if cand and self.cfg["risk"].get("unknown_order_link", "halt") == "halt":
                     reason = ("응답 불명 주문 후보 1건(주문번호 %s): 자동 연결 꺼짐(risk.unknown_order_link=halt), "
                               "수동 확인" % next(iter(cand.values())))
                     self.s.update_order(oid, state="HALT", note=RECOVERY_CONFLICT + reason)

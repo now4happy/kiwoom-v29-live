@@ -28,7 +28,7 @@ DEFAULTS = {
                "max_quote_age_s": 75, "special_sessions": {}},
     "risk": {"daily_loss_limit_krw": None, "daily_loss_limit_pct": 5.0, "max_consecutive_errors": 5,
              "min_cash_reserve_krw": 0, "unknown_order_grace_bars": 3, "cancel_wait_bars": 3,
-             "unknown_order_link": "sole_candidate"},
+             "unknown_order_link": "halt"},
     "exclude_symbols": [],
     "telegram": {"token_file": "", "token": "", "chat_id": "", "allowed_user_ids": [],
                  "input_timeout_s": 300, "confirm_timeout_s": 120, "poll": True},
@@ -86,6 +86,8 @@ def validate(c):
     account = c.get("account_no", "")
     if not isinstance(account, str) or (account and not re.fullmatch(r"[0-9]{10}", account.replace("-", ""))):
         raise ConfigError("account_no 는 비워 두거나 10자리 계좌번호로 설정")
+    if c["mode"] == "real" and not account.strip():
+        raise ConfigError("mode=real 은 account_no(10자리 계좌번호)를 반드시 설정해야 합니다")
     db_name = os.path.basename(str(c["db_path"])).lower()
     if not db_name.endswith(".db") or db_name == "orders.db" or re.fullmatch(r"r[0-9]+.*\.db", db_name):
         raise ConfigError("db_path 는 v29 전용 .db 파일이어야 합니다 (매직스플릿 orders.db·계좌 DB 이름 금지): %s" % db_name)

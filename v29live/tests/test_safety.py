@@ -58,7 +58,8 @@ class Orders(Base):
             self.assertTrue(partial_sells or all(f[4] <= 100 for f in e.fills if f[2] == "S"))
 
     def test_timeout_after_accept_no_resend(self):
-        r, fake, clock = self.runner()
+        # Opt-in regression: response-lost auto-link only when risk.unknown_order_link="sole_candidate".
+        r, fake, clock = self.runner(risk=dict(H.SOLE_CANDIDATE))
         fake.timeout_after_accept = 1
         r.start()
         H.run_days(r, clock, self.days[:1])
@@ -254,7 +255,7 @@ class LockAndConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "c.json")
             for extra, ok in (({"mode": "real"}, False), ({"mode": "real", "real_confirm": "yes"}, False),
-                              ({"mode": "real", "real_confirm": C.REAL_CONFIRM}, True)):
+                              ({"mode": "real", "real_confirm": C.REAL_CONFIRM, "account_no": "0000000001"}, True)):
                 raw = dict(extra, symbols=[{"code": "475050", "seed": 1_000_000, "etf": True}])
                 with open(p, "w", encoding="utf-8") as f:
                     json.dump(raw, f)
@@ -263,6 +264,29 @@ class LockAndConfig(unittest.TestCase):
                 else:
                     with self.assertRaises(C.ConfigError):
                         C.load(p)
+
+    def test_real_requires_account_no(self):
+        """mode=real refuses to start without account_no; dryrun/mock may leave it empty (fake values only)."""
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.json")
+
+            def load(**extra):
+                raw = dict(extra, symbols=[{"code": "475050", "seed": 1_000_000, "etf": True}])
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump(raw, f)
+                return C.load(p)
+
+            real = {"mode": "real", "real_confirm": C.REAL_CONFIRM}
+            for missing in ({}, {"account_no": ""}, {"account_no": "   "}):
+                with self.subTest(real=missing), self.assertRaises(C.ConfigError) as ctx:
+                    load(**real, **missing)
+                self.assertIn("account_no", str(ctx.exception))
+            self.assertEqual(load(**real, account_no="0000000001")["account_no"], "0000000001")
+            self.assertEqual(load(**real, account_no="00000000-01")["mode"], "real")
+            for mode in ("dryrun", "mock"):
+                with self.subTest(mode=mode):
+                    self.assertEqual(load(mode=mode)["account_no"], "")
+                    self.assertEqual(load(mode=mode, account_no="")["account_no"], "")
 
     def test_etf_flag_must_be_explicit(self):
         with self.assertRaises(C.ConfigError):

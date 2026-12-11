@@ -398,3 +398,38 @@ python -X utf8 -m pytest -q                                  # 89 passed, 1 skip
 
 - 건너뛴 1개는 `RealDataRepro.test_475050_fills_byte_identical`(`V29_REPRO_CSV` 없음). 로컬 원본 1분봉 CSV를 지정해 따로 실행하면 엔진·replay 일치 검사는 통과했습니다. `V29_REPRO_FILLS` 바이트 비교는 로컬에 남은 기준 체결 CSV 7개 중 2개와 일치, 5개와 불일치였습니다. 불일치 파일의 출처(어느 설정·엔진 판으로 만든 것인지)는 확인하지 못했습니다. 이번 커밋은 `engine_v29.py`·`replay.py`를 바꾸지 않았습니다.
 - 추적 Python 파일 22개 `ast.parse(..., feature_version=(3, 10))` 통과. 전체 추적 파일 `detect-secrets` 1.5.0 결과 0건, 개인 Windows 경로 0건.
+
+## 정책 결정 2개 (2026-12-11)
+
+범위: 풀이님 결정 2개 반영. 실전·모의 주문 0건, 키움 네트워크 호출 0회, 모의 서버 시험 없음, 서버 적용 없음. 모든 시험은 `FakeKiwoom`과 임시 SQLite만 씁니다. 시험 계좌번호는 가짜 값 `0000000001`만 씁니다.
+
+### 코드 변경
+
+- `config.py`: `DEFAULTS["risk"]["unknown_order_link"]`를 `"halt"`로 변경. `mode == "real"`이면 `account_no`가 비어 있거나 공백일 때 `ConfigError`(시작 거부). `dryrun`·`mock`은 빈 값 허용.
+- `broker.py`: 설정에 값이 없을 때의 대체값도 `"halt"`.
+- `config.example.json`: `"unknown_order_link": "halt"`. `mode`는 `dryrun`, `account_no`는 빈 값 그대로(예시 설정으로 바로 시작 가능).
+- 취소 의도 기록 뒤 전송 전 종료(결정 2): 코드 변경 없음.
+
+### 기존 시험 정리
+
+이전 기본값 `sole_candidate`에 기대던 시험은 `risk.unknown_order_link="sole_candidate"`를 명시해 선택 동작 회귀 시험으로 남겼습니다(`helpers.SOLE_CANDIDATE`): `test_safety.Orders.test_timeout_after_accept_no_resend`, `test_round2.Round2.test_unknown_order_halt_survives_restart_and_reconciles_late_evidence`, `test_round3.RestartRecovery.test_restart_faults`, `test_round3_items134.SoleRestCandidate.test_unaccepted_request_and_sole_external_rest_is_wire_identical`·`test_missing_identity_fields`, `RestartEveryStage.test_every_stage`. `DeployReadiness`는 예시 설정의 기본값 `halt`와 빈 `account_no`를 확인합니다. `test_real_needs_explicit_confirm`의 통과 사례에는 가짜 `account_no`를 넣었습니다.
+
+### 새 시험
+
+| 시험 | 결과 |
+|---|---|
+| `DefaultHaltPolicy.test_default_value_is_halt` | `DEFAULTS`와 `unknown_order_link`를 적지 않은 시험 설정 모두 `halt`. 허용되지 않는 값은 시작 거부 |
+| `DefaultHaltPolicy.test_default_sole_candidate_halts_without_link_or_cancel` (타임아웃 후 접수·응답 유실 / 미접수 + 같은 조건 외부 REST 주문 1건) | 두 경우 모두 HALT(`unknown_order_link=halt`), 주문번호 연결 없음, 취소(`kt10003`) 0건, 전송 1회, 원장 = 가짜 키움 보유 |
+| `DefaultHaltPolicy.test_default_restart_after_unknown_send_halts` (POST 접수 후 원장 갱신 전 종료 / POST 응답 유실 후 재시작) | HALT, 연결 없음, 취소 0건, 신규 주문 0건 |
+| `DefaultHaltPolicy.test_default_cancel_intent_before_post_halts_without_recancel` (결정 2) | 취소 의도 기록 뒤 `kt10003` 전 종료 → 재시작 뒤 HALT, 재취소 0건, 신규 주문 0건. 기존 `RestartEveryStage`의 같은 단계도 그대로 통과 |
+| `LockAndConfig.test_real_requires_account_no` | `mode=real`에서 `account_no` 없음·빈 값·공백 → `ConfigError`. 가짜 `0000000001`(하이픈 포함 형식도) → 통과. `dryrun`·`mock`은 빈 값 통과 |
+
+### 오프라인 시험 (Windows, Python 3.12.10, 임시 클론)
+
+```text
+python -X utf8 -m unittest discover -s v29live/tests -t .   # Ran 95 tests in 61.8s … OK (skipped=1)
+python -X utf8 -m pytest -q                                  # 94 passed, 1 skipped, 132 subtests passed in 61.14s
+```
+
+- 건너뛴 1개는 이전과 같은 `RealDataRepro.test_475050_fills_byte_identical`(`V29_REPRO_CSV` 없음).
+- 추적 Python 파일 22개 `ast.parse(..., feature_version=(3, 10))` 통과. 전체 추적 파일 `detect-secrets` 1.5.0 결과 0건, 개인 Windows 경로 0건. 시험 계좌번호는 가짜 `0000000001`뿐입니다.

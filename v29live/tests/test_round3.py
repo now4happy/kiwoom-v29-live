@@ -18,8 +18,8 @@ class HardStop(BaseException):
 
 
 class RestartRecovery(unittest.TestCase):
-    def open_runner(self, directory, fake=None, at=START):
-        runner, fake, clock = H.make(directory, {CODE: BARS}, start=at, fake=fake)
+    def open_runner(self, directory, fake=None, at=START, **over):
+        runner, fake, clock = H.make(directory, {CODE: BARS}, start=at, fake=fake, **over)
         self.addCleanup(runner.store.close)
         runner.start()
         return runner, fake, clock
@@ -39,7 +39,8 @@ class RestartRecovery(unittest.TestCase):
                 tmp = H.tmpdir()
                 self.addCleanup(tmp.cleanup)
                 directory = tmp.name
-                runner, fake, clock = self.open_runner(directory)
+                # Opt-in regression for the non-default auto-link policy; default "halt" is in DefaultHaltPolicy.
+                runner, fake, clock = self.open_runner(directory, risk=dict(H.SOLE_CANDIDATE))
                 if scenario == "before_send":
                     with patch.object(runner.broker, "send", side_effect=HardStop), self.assertRaises(HardStop):
                         runner.tick()
@@ -83,7 +84,8 @@ class RestartRecovery(unittest.TestCase):
                 self.assertEqual(runner.store.order(oid)["state"], before)
                 self.assertEqual(len(fake.sent_orders()), sent)
                 runner.store.close()
-                recovered, _, clock = self.open_runner(directory, fake, clock() + timedelta(minutes=1))
+                recovered, _, clock = self.open_runner(directory, fake, clock() + timedelta(minutes=1),
+                                                       risk=dict(H.SOLE_CANDIDATE))
                 recovered.tick()
                 halted = scenario in {"before_send", "manual_only_after_lost_request",
                                       "manual_overlap", "external_rest_overlap"}

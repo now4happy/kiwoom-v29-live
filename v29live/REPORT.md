@@ -16,7 +16,7 @@
 | 재현 | 실제 475050 1분봉(2024-01-30~2026-11-26)에서 한 봉씩 진행 결과가 엔진과 **체결·거래·일별자산·카운터 모두 동일**, 원본 ZIP 의 `out/fills_475050.csv` 와 **바이트 일치**. 실행기 전체(가짜 키움 분봉→판정→모의 주문→취소→체결조회→반영) 결과는 §6 |
 | 첫 종목 | 475050, 시드 1,000,000원 → 코어 600,000 / 현금 400,000 / 1층 114,000원 |
 | 시험 | 단위·통합 시험 63개(실제 데이터 1개는 환경변수 있을 때) — 전부 통과 |
-| 기본 모드 | `dryrun`(주문 없음). 실전은 설정에 `mode="real"` 과 `real_confirm="REAL-ORDERS-ON"` 을 **둘 다** 적어야 함 |
+| 기본 모드 | `dryrun`(주문 없음). 실전은 설정에 `mode="real"` 과 `real_confirm="REAL-ORDERS-ON"` 을 **둘 다** 적고 `account_no`(10자리)도 채워야 함 |
 
 ## 1. 구조
 
@@ -67,7 +67,8 @@ v29live/
 | `risk.max_consecutive_errors` | API 오류 연속 횟수 → 새 주문 멈춤 | 5 |
 | `risk.min_cash_reserve_krw` | 매수 후 남길 예수금(매직스플릿 몫 보호용) | 0 |
 | `risk.unknown_order_grace_bars` / `cancel_wait_bars` | 응답 불명 주문 조회 횟수 / 취소 확인 대기 봉 수 | 3 / 3 |
-| `account_no` | 응답 불명 주문의 계좌 대조에 사용하는 선택 설정. 실제 값은 로컬 설정에만 입력 | 빈 값 |
+| `risk.unknown_order_link` | 응답 불명 주문 처리. `halt`(기본): 후보가 1건이어도 연결·취소하지 않고 HALT(수동 확인). `sole_candidate`: 명시했을 때만, 운영 조건 전제로 단독 후보에 자동 연결 | halt |
+| `account_no` | 응답 불명 주문의 계좌 대조. **`mode=real`에서는 필수**(비우면 시작 거부). `dryrun`·`mock`은 비워도 됨. 실제 값은 로컬 설정에만 입력 | 빈 값 |
 | `exclude_symbols` | 다른 프로그램(매직스플릿)이 다루는 종목. 여기 있는 종목은 시작 거부 | [] |
 | `telegram.token_file`, `chat_id`, `allowed_user_ids` | **비워 둠.** 전용 봇 토큰 파일, 방, 허용 사용자 id | 비움 |
 | `symbols[]` | `code`, `name`, `seed`(원), `core_ratio`(기본 0.19), `market`(KOSPI/KOSDAQ), `etf`(true/false 필수), `enabled` | 475050 · 1,000,000 · 0.19 · KOSPI · true |
@@ -218,7 +219,7 @@ F 잠금 켬/끔 (같은 475050 데이터, 시드 60,000,000, 2024-01-30~2026-11
 # 코드: /opt/kiwoom-v29-live/v29live/  설정: /etc/kiwoom-v29-live/config.json (config.example.json 복사)
 python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --check     # 네트워크·키 없이 설정·층 크기 확인
 python3 -X utf8 -m unittest discover -s v29live/tests -t .                       # 가짜 서버 시험
-# 1단계 dryrun(기본) → 2단계 mode=mock 모의 계좌 → 3단계 mode=real + real_confirm
+# 1단계 dryrun(기본) → 2단계 mode=mock 모의 계좌 → 3단계 mode=real + real_confirm + account_no
 sudo cp v29live/systemd/kiwoom-v29-live.service /etc/systemd/system/ && sudo systemctl daemon-reload
 sudo systemctl enable --now kiwoom-v29-live
 python3 -X utf8 -m v29live --config … --clear-halt 475050   # 점검 뒤 종목 중지 해제(서비스를 멈춘 상태에서)
@@ -304,14 +305,14 @@ Muse confirmed the engine source hash against the local extract. The UTC GCP run
 | 경우 | 동작 |
 |---|---|
 | 내 요청이 **전송 전 연결 실패**(연결 거부·DNS 실패)로 확실히 미접수 + 같은 계좌·조건의 외부 REST 주문 1건 | `OrderRejected`(접수 안 됨)로 기록, 후보 검색 자체를 하지 않음. 다음 봉 주문 전 확인에서 외부 미체결을 보고 `CONFLICT` HALT. 외부 주문 취소 0건, 신규 주문 0건 |
-| 내 요청이 **응답 불명**(타임아웃 등) + 같은 계좌·조건·시각(−1~+10초)·KRX·REST 외부 주문 1건 | 키움 조회 결과가 "내 주문이 접수되고 응답만 유실된 경우"와 **필드 단위로 같습니다**(시험으로 확인). 키움 REST 응답에는 앱·클라이언트 식별자가 없으므로 프로그램이 둘을 구분할 수 없습니다. 기본값 `risk.unknown_order_link="sole_candidate"`는 '관리 종목을 계좌 내 다른 주문과 공유하지 않는다'는 운영 조건을 전제로 연결합니다. 이 조건이 깨지면 오연결이 가능합니다 |
-| 위와 같으나 `risk.unknown_order_link="halt"` | 후보가 1건이어도 연결·취소하지 않고 HALT(수동 확인). 정상적인 응답 유실도 HALT가 됩니다 |
+| 내 요청이 **응답 불명**(타임아웃 등) + 같은 계좌·조건·시각(−1~+10초)·KRX·REST 외부 주문 1건 | 키움 조회 결과가 "내 주문이 접수되고 응답만 유실된 경우"와 **필드 단위로 같습니다**(시험으로 확인). 키움 REST 응답에는 앱·클라이언트 식별자가 없으므로 프로그램이 둘을 구분할 수 없습니다. **기본값 `risk.unknown_order_link="halt"`**(2026-12-11 결정)는 후보가 1건이어도 연결·취소하지 않고 HALT(수동 확인)합니다. 정상적인 응답 유실도 HALT가 됩니다 |
+| 위와 같으나 `risk.unknown_order_link="sole_candidate"`를 **명시** | '관리 종목을 계좌 내 다른 주문과 공유하지 않는다'는 운영 조건을 전제로 단독 후보에 연결·취소합니다. 이 조건이 깨지면 외부 주문 오연결이 가능합니다(시험에서 재현) |
 | 같은 종목에 오늘 이 프로그램 것이 아닌 주문 이력이 하나라도 있음(취소·전량체결 포함, 내 주문의 취소 행 제외) | 운영 조건 위반 증거로 보고 연결 없이 HALT (이번에 추가) |
 | 후보 2건 이상, 시각·계좌·거래소·채널 불일치 | 기존대로 연결 없이 HALT |
 
 필드 누락(키움 명세: `ka10075`는 `acnt_no`·`stex_tp`·`stex_tp_txt`·`sor_yn`을 주고 `kt00007`은 `dmst_stex_tp`·`comm_ord_tp`를 주며 계좌번호는 주지 않음. 두 조회 모두 토큰의 계좌 범위):
 
-- 계좌(`acnt_no`) 없음: 토큰 계좌 범위만으로 판단해 연결합니다(`kt00007`에는 원래 계좌 필드가 없음). 값이 있으면 설정 `account_no`와 같아야 하고, 값이 있는데 `account_no`가 비어 있으면 확인할 수 없으므로 HALT입니다. **실전 설정에는 `account_no`를 채워야 응답 불명 자동 복구가 됩니다.**
+- 계좌(`acnt_no`) 없음: 토큰 계좌 범위만으로 판단해 연결합니다(`kt00007`에는 원래 계좌 필드가 없음). 값이 있으면 설정 `account_no`와 같아야 하고, 값이 있는데 `account_no`가 비어 있으면 확인할 수 없으므로 HALT입니다. `mode=real`에서는 `account_no`가 비어 있으면 시작을 거부합니다(2026-12-11).
 - 거래소 없음: 미체결·주문이력 어느 쪽에도 거래소 값이 없으면 HALT(이번 수정 전에는 통과). 한쪽에라도 KRX가 있고 다른 값이 없으면 연결합니다. `sor_yn=Y`는 SOR로 보고 HALT.
 - 채널(`comm_ord_tp`) 없음: HALT(이번 수정 전에는 통과). REST 채널 값(`REST API`/`RESTAPI`)은 실서버 미확인이며, 값이 다르면 모든 자동 복구가 HALT 쪽으로 실패합니다.
 
@@ -326,7 +327,14 @@ Muse confirmed the engine source hash against the local extract. The UTC GCP run
 - 설정 검증 추가: `db_path`는 `.db`이고 매직스플릿의 `orders.db`나 계좌 DB 이름(`R<숫자>….db`)이면 시작을 거부합니다. `db_path`·`lock_path`·`log_path`는 서로 달라야 합니다.
 - 각 주문 단계에서 강제 종료 후 재시작해도 신규 주문 중복·취소 중복은 0건입니다. 취소 의도를 기록한 뒤 `kt10003` 전송 전에 종료되면, 전송 여부를 알 수 없어 다시 취소하지 않고 HALT합니다. 이때 주문은 키움에 살아 있을 수 있어 사람이 확인해야 합니다.
 
-### Muse에게 묻는 질문
+### Muse에게 묻는 질문 (해결: 2026-12-11 풀이님 결정)
 
-- 응답 불명 주문의 기본 처리를 `sole_candidate`(운영 조건 전제 자동 연결, 현재 기본값)로 둘지 `halt`(항상 수동 확인)로 바꿀지 결정이 필요합니다. 프로그램만으로는 동일 조건 외부 REST 주문과 내 주문을 구분할 수 없습니다.
-- 취소 의도 기록 후 전송 전 종료(드묾)에서 주문이 살아 있는 채 HALT되는 동작을 유지할지, 키움 주문이력에 취소 행이 없을 때 1회 재취소를 허용할지 결정이 필요합니다. 재취소를 허용하면 취소가 실제로 접수됐지만 이력 반영이 늦은 경우 취소가 2번 전송될 수 있습니다.
+- ~~응답 불명 주문의 기본 처리를 `sole_candidate`로 둘지 `halt`로 바꿀지~~ → **해결: 기본값 `halt`.** `sole_candidate`는 설정에 명시했을 때만 씁니다. 아래 "정책 결정 2개" 참고.
+- ~~취소 의도 기록 후 전송 전 종료에서 HALT를 유지할지, 1회 재취소를 허용할지~~ → **해결: HALT + 즉시 알림 유지, 자동 재취소 없음.** 코드 변경 없음.
+
+## 정책 결정 2개 (2026-12-11)
+
+1. **응답 불명 주문 기본값 `halt`.** `config.py`·`broker.py`·`config.example.json`의 `risk.unknown_order_link` 기본값을 `sole_candidate`에서 `halt`로 바꿨습니다. 기본 설정에서는 `OrderUnknown`(응답 불명) 주문의 같은 조건 후보가 1건이어도(외부 REST 주문이 정확히 같은 조건이어도) 연결·취소하지 않고 그 종목을 HALT합니다. 정상적인 응답 유실도 HALT가 되며 사람이 키움 화면에서 확인해야 합니다. `sole_candidate`는 설정에 명시했을 때만 동작합니다. 같은 결정으로 **`mode=real`은 `account_no`(10자리)가 비어 있거나 공백이면 시작을 거부**합니다. `dryrun`·`mock`은 비워도 시작합니다.
+2. **취소 의도 기록 뒤 `kt10003` 전송 전 종료: HALT + 즉시 알림 유지, 자동 재취소 안 함.** 중복 취소가 오류로만 끝나는지는 실제 키움 모의 서버에서 확인되지 않았습니다. 코드 변경 없음. 기존 시험(`partial_fill_cancel_intent_before_post`)과 기본 설정 시험으로 확인했습니다.
+
+시험 근거는 VERIFY.md "정책 결정 2개 (2026-12-11)"에 있습니다.

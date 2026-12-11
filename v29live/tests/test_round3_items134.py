@@ -144,10 +144,12 @@ class SoleRestCandidate(Base):
 
     def test_unaccepted_request_and_sole_external_rest_is_wire_identical(self):
         """Ambiguous timeout: Kiwoom returns the same rows whether the order is ours or an external REST order."""
-        legit = self.observe("accepted_response_lost")
-        foreign = self.observe("unaccepted_plus_external_rest")
+        sole = dict(H.SOLE_CANDIDATE)
+        legit = self.observe("accepted_response_lost", risk=sole)
+        foreign = self.observe("unaccepted_plus_external_rest", risk=sole)
         self.assertEqual(legit[4], foreign[4])
-        # Default sole_candidate mode: the order number is linked in BOTH cases (operating rule assumption).
+        # Opt-in sole_candidate mode: the order number is linked in BOTH cases (operating rule assumption),
+        # i.e. the external REST order is mis-linked. This is why the default is "halt".
         for runner, fake, clock, oid, _ in (legit, foreign):
             self.advance(runner, clock)
             self.assertEqual(runner.store.order(oid)["ord_no"], "0001001")
@@ -181,7 +183,9 @@ class SoleRestCandidate(Base):
         }
         for name, (strips, expected) in cases.items():
             with self.subTest(case=name):
-                over = {"account_no": ""} if name == "account_present_but_not_configured" else {}
+                over = {"risk": dict(H.SOLE_CANDIDATE)}               # opt-in: exercises the link checks
+                if name == "account_present_but_not_configured":
+                    over["account_no"] = ""
                 runner, fake, clock, _ = self.open_runner(**over)
                 fake.timeout_after_accept = 1
                 runner.tick()
@@ -357,8 +361,8 @@ class DelayCancelClock(Base):
 class RestartEveryStage(Base):
     """Crash (BaseException) at each lifecycle stage, reopen SQLite with a new Runner, verify recovery."""
 
-    def run_stage(self, stage):
-        runner, fake, clock, directory = self.open_runner()
+    def run_stage(self, stage, **over):
+        runner, fake, clock, directory = self.open_runner(**over)
         expect = "recovered"
         if stage == "pre_sending_in_broker_reads":
             with patch.object(runner.client, "holdings", side_effect=HardStop), self.assertRaises(HardStop):
@@ -414,7 +418,7 @@ class RestartEveryStage(Base):
                 self.assertEqual(runner.store.order(oid)["state"], "CANCELING")
             self.assertEqual(runner.traders[CODE].e.shares, 0)
         before = dict(sent=len(fake.sent_orders()), cancels=self.count(fake, "kt10003"))
-        recovered, clock = self.restart(runner, fake, clock, directory)
+        recovered, clock = self.restart(runner, fake, clock, directory, **over)
         recovered.tick()
         for _ in range(4 if expect == "halt" else 0):
             self.advance(recovered, clock)
@@ -427,7 +431,8 @@ class RestartEveryStage(Base):
                   "fill_done_before_engine_apply")
         for stage in stages:
             with self.subTest(stage=stage):
-                runner, fake, before, expect = self.run_stage(stage)
+                # Opt-in regression for sole_candidate; the default-"halt" path is in DefaultHaltPolicy.
+                runner, fake, before, expect = self.run_stage(stage, risk=dict(H.SOLE_CANDIDATE))
                 self.assert_ledger_invariants(runner, fake)
                 first = runner.store.order(1)
                 if expect == "halt":
@@ -456,6 +461,64 @@ class RestartEveryStage(Base):
                 timeline(runner, fake, "item4 " + stage)
 
 
+# ---------------------------------------------------------------- policy 2026-12-11
+class DefaultHaltPolicy(RestartEveryStage):
+    """Owner decision 2026-12-11: risk.unknown_order_link defaults to "halt". With no risk override, a
+    response-lost order HALTs for manual review even with exactly one matching candidate: no link, no cancel."""
+
+    def test_default_value_is_halt(self):
+        from v29live import config as C
+        self.assertEqual(C.DEFAULTS["risk"]["unknown_order_link"], "halt")
+        runner, fake, clock, _ = self.open_runner()                 # helpers config sets no unknown_order_link
+        self.assertEqual(runner.cfg["risk"]["unknown_order_link"], "halt")
+        with self.assertRaises(C.ConfigError):
+            C.validate(C._merge(C.DEFAULTS, {"risk": {"unknown_order_link": "link"}, "symbols": [
+                {"code": CODE, "seed": 1_000_000, "etf": True}]}))
+
+    def test_default_sole_candidate_halts_without_link_or_cancel(self):
+        for scenario in ("accepted_response_lost", "unaccepted_plus_external_rest"):
+            with self.subTest(scenario=scenario):
+                runner, fake, clock, oid, _ = SoleRestCandidate.observe(self, scenario)
+                self.assertEqual(runner.store.order(oid)["state"], "UNKNOWN")
+                self.assertEqual(sum(o.get("kind") != "cancel" for o in fake.orders.values()), 1)  # 1 candidate
+                for _ in range(3):
+                    self.advance(runner, clock)
+                order = runner.store.order(oid)
+                self.assertEqual(order["state"], "HALT")
+                self.assertIsNone(order["ord_no"])
+                self.assertIn("unknown_order_link=halt", runner.halts()[CODE])
+                self.assertEqual(self.count(fake, "kt10003"), 0)          # the candidate is never cancelled
+                self.assertEqual(len(fake.sent_orders()), 1)              # never re-sent
+                self.assertEqual(runner.link(CODE), oid)
+                self.assertEqual(runner.traders[CODE].e.shares, fake.hold.get(CODE, 0))
+                self.assert_ledger_invariants(runner, fake)
+
+    def test_default_restart_after_unknown_send_halts(self):
+        for stage in ("post_accepted_before_ledger", "post_response_lost"):
+            with self.subTest(stage=stage):
+                runner, fake, before, _ = self.run_stage(stage)
+                for _ in range(4):
+                    self.advance(runner, runner.now)
+                order = runner.store.order(1)
+                self.assertEqual(order["state"], "HALT")
+                self.assertIsNone(order["ord_no"])
+                self.assertIn(CODE, runner.halts())
+                self.assertEqual(len(fake.sent_orders()), before["sent"])
+                self.assertEqual(self.count(fake, "kt10003"), 0)
+                self.assert_ledger_invariants(runner, fake)
+
+    def test_default_cancel_intent_before_post_halts_without_recancel(self):
+        """Policy 2 (no code change): cancel intent recorded, process stops before kt10003 -> HALT, no re-cancel."""
+        runner, fake, before, expect = self.run_stage("partial_fill_cancel_intent_before_post")
+        self.assertEqual(expect, "halt")
+        self.assertIn(CODE, runner.halts())
+        self.assertEqual(self.count(fake, "kt10003"), before["cancels"])
+        self.assertEqual(len(fake.sent_orders()), before["sent"])
+        self.assert_ledger_invariants(runner, fake)
+
+    test_every_stage = None
+
+
 class DeployReadiness(unittest.TestCase):
     ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -467,7 +530,8 @@ class DeployReadiness(unittest.TestCase):
         from v29live import config as C
         cfg = C.load(os.path.join(self.ROOT, "config.example.json"))
         self.assertEqual(cfg["mode"], "dryrun")
-        self.assertEqual(cfg["risk"]["unknown_order_link"], "sole_candidate")
+        self.assertEqual(cfg["risk"]["unknown_order_link"], "halt")
+        self.assertEqual(cfg["account_no"], "")                       # dryrun example starts without an account
         state_dir = "/var/lib/kiwoom-v29-live/"
         for key in ("db_path", "lock_path", "log_path"):
             self.assertTrue(str(json.loads(self.read("config.example.json"))[key]).startswith(state_dir), key)

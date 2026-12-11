@@ -10,6 +10,10 @@ from v29live.runner import KST, Runner
 from .fake_kiwoom import FAKE_ACCOUNT, FakeKiwoom, bars_from_csv
 
 
+# Explicit opt-in for the non-default response-lost auto-link policy (default is "halt").
+SOLE_CANDIDATE = {"unknown_order_link": "sole_candidate"}
+
+
 class Clock:
     def __init__(self, t):
         self.t = t
