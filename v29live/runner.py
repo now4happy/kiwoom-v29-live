@@ -7,16 +7,19 @@
 """
 import json
 import logging
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
 from . import config as C
 from . import engine_v29 as v29
+from .alerts import AlertDispatcher
 from .broker import DONE, HALT, WAIT, Broker
 from .kiwoom_client import Client, KiwoomError
 from .store import Store
 from .telegram_bot import FIELDS, Telegram, fmt_value, fmt_won
 from .trader import LedgerError, Trader, make_cfg
+from .watcher import CancelWatcher
 
 KST = timezone(timedelta(hours=9))
 VERSION = "kiwoom-v29-live v1"
@@ -29,96 +32,154 @@ def hm(s):
 
 
 class Runner:
-    def __init__(self, cfg, client=None, tg_transport=None, now=None, sleep=time.sleep):
+    def __init__(self, cfg, client=None, tg_transport=None, now=None, sleep=time.sleep,
+                 fallback_transport=None, fallback_sink=None):
         self.cfg = cfg
         self.mode = cfg["mode"]
         self.now = now or (lambda: datetime.now(KST))
         self.sleep = sleep
+        self._lock = threading.RLock()
         self.store = Store(cfg["db_path"], cfg.get("db_synchronous", "FULL"))
         prefix = "" if self.mode == "real" else "[%s] " % self.mode.upper()
         self.tg = Telegram(cfg["telegram"], self.store, self.log, transport=tg_transport,
                            clock=lambda: self.now().timestamp(), prefix=prefix)
         self.tg.handlers = self
+        self.alerts = AlertDispatcher(self.tg, self.store, cfg, self.now,
+                                      fallback_transport=fallback_transport, fallback_sink=fallback_sink)
         self.client = client
-        self.broker = Broker(client, self.store, cfg, self.log, self.now) if self.mode in ("mock", "real") else None
+        self.broker = Broker(client, self.store, cfg, self.log, self.now, lock=self._lock) if self.mode in ("mock", "real") else None
         self.specs = {s["code"]: s for s in cfg["symbols"] if s.get("enabled", True)}
         self.traders = {}
         self.errors = 0
         self._last_err = {}
         self.next_poll = {}
+        self.watcher = CancelWatcher(
+            self.broker, self.store, cfg, self.log, self.now, lock=self._lock,
+            own_qty_fn=lambda code: self.traders[code].e.shares if code in self.traders else 0,
+            on_settled=self.apply_order_result, on_halt=self.halt, alerts=self.alerts,
+            quote_errors_fn=lambda: self.errors,
+        )
 
     # ---------- 로그·알림 ----------
-    def log(self, level, msg, code=None, notify=None):
+    def log(self, level, msg, code=None, notify=None, critical=False, dedup_key=None):
         getattr(log_, level)(msg)
         at = self.now().isoformat(timespec="seconds")
         if level in ("warning", "error"):
             self.store.event(at, code, level, msg)
         if notify or (notify is None and level == "error"):
-            key = msg[:80]
+            key = dedup_key or msg[:80]
             t = self.now().timestamp()
             if t - self._last_err.get(key, 0) > 600:        # 같은 오류는 10분에 한 번만
                 self._last_err[key] = t
-                self.tg.send(("⚠️ 오류: " if level == "error" else "") + msg)
+                tg_msg = ("⚠️ 오류: " if level == "error" else "") + msg
+                self.alerts.dispatch(level, tg_msg, code=code, critical=critical or (level == "error"),
+                                     dedup_key=dedup_key)
 
     # ---------- 상태 ----------
     def halts(self):
         return self.store.get("halts", {})
 
     def halt(self, code, reason):
-        h = self.halts()
-        if h.get(code) != reason:
-            h[code] = reason
-            self.store.put("halts", h)
-            self.log("error", "%s 주문 중지: %s" % (code, reason), code)
+        with self._lock:
+            h = self.halts()
+            if code not in h:
+                h[code] = reason
+                self.store.put("halts", h)
+                self.log("error", "%s 주문 중지: %s" % (code, reason), code, notify=True,
+                         critical=True, dedup_key="halt:%s" % code)
 
     def link(self, code):
         return self.store.get("link:" + code)
 
     def save(self, code, oid="keep"):
-        t = self.traders[code]
-        with self.store.tx():
-            self.store.save_state(code, t.dump(), self.now().isoformat(timespec="seconds"))
-            if oid != "keep":
-                self.store.put("link:" + code, oid)
+        with self._lock:
+            t = self.traders[code]
+            with self.store.tx():
+                self.store.save_state(code, t.dump(), self.now().isoformat(timespec="seconds"))
+                if oid != "keep":
+                    self.store.put("link:" + code, oid)
+
+    def apply_order_result(self, code, oid, qty, px, m=None, now_dt=None):
+        """확정된 브로커 체결 결과를 Trader 원장에 최대 1회 원자적으로 반영한다."""
+        with self._lock:
+            t = self.traders.get(code)
+            if t is None:
+                return False
+            o = self.store.order(oid) if oid is not None else None
+            if o is not None and o.get("applied_at") is not None:
+                if t.e.pending is None and self.link(code) == oid:
+                    self.save(code, None)
+                return False
+            now_dt = now_dt or self.now()
+            at = now_dt.isoformat(timespec="seconds")
+            if t.e.pending is None:
+                if oid is not None and o is not None and o.get("state") == "DONE":
+                    self.store.mark_applied(oid, at)
+                if self.link(code) == oid:
+                    self.save(code, None)
+                return False
+            if m is None:
+                if now_dt.date().isoformat() == t.e.day:
+                    m = max((t.last_m or 0) + 1, now_dt.hour * 60 + now_dt.minute)
+                else:
+                    m = (t.last_m or 0) + 1
+            with self.store.tx():
+                if oid is not None and o is not None and o.get("state") == "DONE":
+                    if not self.store.mark_applied(oid, at):
+                        return False
+                self._apply(code, m, qty, px)
+                self.save(code, None)
+            return True
 
     # ---------- 시작 ----------
     def start(self):
-        for code, spec in self.specs.items():
-            text = self.store.load_state(code)
-            if text:
-                t = Trader.load(text)
-                if t.e.c.f_lock:
-                    t.e.c.f_lock = False
-                    t.e.lock_until, t.e.f_done = "", False
-                    self.log("warning", "%s 저장 상태의 F 잠금을 끔 (F 개념 미사용)" % code, code)
-            else:
-                t = Trader(make_cfg(spec))
-                self.log("info", "%s 새 상태: 시드 %s, 1층 %s" % (code, fmt_won(spec["seed"]), fmt_won(t.e.budget)), code)
-            self.traders[code] = t
-            for field, cur in (("seed", t.e.c.seed), ("core_ratio", t.e.c.ratio)):
-                if abs(float(spec[field]) - float(cur)) > 1e-9:
-                    self.store.queue_setting(code, field, spec[field], self.now().isoformat(timespec="seconds"),
-                                             "config-file")
-                    self.store.log_setting(self.now().isoformat(timespec="seconds"), code, field, cur, spec[field],
-                                           "config-file", "restart", "QUEUED")
-            self.apply_queued(code)
-            self.save(code)
-        if self.broker:
-            for code, t in self.traders.items():
-                oid = self.link(code)
-                if oid is not None and not t.e.pending:
-                    oid = None
-                    self.save(code, None)
-                if t.e.pending and oid is None:
-                    self.halt(code, "엔진에 주문이 있는데 기록장 연결이 없음(전송 전 종료 추정, 수동 확인)")
-                    continue
-                try:
-                    reason = self.broker.startup_check(code, t.e.shares, oid)
-                except KiwoomError as e:
-                    reason = "시작 대조 조회 실패: %s" % e
-                if reason:
-                    self.halt(code, reason)
-        self.tg.send("v29 시작 (%s)\n%s" % (self.mode, self.status_line()), keyboard=True)
+        with self._lock:
+            for code, spec in self.specs.items():
+                text = self.store.load_state(code)
+                if text:
+                    t = Trader.load(text)
+                    if t.e.c.f_lock:
+                        t.e.c.f_lock = False
+                        t.e.lock_until, t.e.f_done = "", False
+                        self.log("warning", "%s 저장 상태의 F 잠금을 끔 (F 개념 미사용)" % code, code)
+                else:
+                    t = Trader(make_cfg(spec))
+                    self.log("info", "%s 새 상태: 시드 %s, 1층 %s" % (code, fmt_won(spec["seed"]), fmt_won(t.e.budget)), code)
+                self.traders[code] = t
+                for field, cur in (("seed", t.e.c.seed), ("core_ratio", t.e.c.ratio)):
+                    if abs(float(spec[field]) - float(cur)) > 1e-9:
+                        self.store.queue_setting(code, field, spec[field], self.now().isoformat(timespec="seconds"),
+                                                 "config-file")
+                        self.store.log_setting(self.now().isoformat(timespec="seconds"), code, field, cur, spec[field],
+                                               "config-file", "restart", "QUEUED")
+                self.apply_queued(code)
+                self.save(code)
+            if self.broker:
+                for code, t in self.traders.items():
+                    oid = self.link(code)
+                    if oid is not None and not t.e.pending:
+                        oid = None
+                        self.save(code, None)
+                    if oid is not None:
+                        linked_order = self.store.order(oid)
+                        if linked_order and linked_order.get("state") == "DONE" and linked_order.get("applied_at") is None:
+                            self.apply_order_result(
+                                code, oid, int(linked_order.get("filled_qty") or 0),
+                                float(linked_order.get("avg_px") or 0.0), m=(t.last_m or 0) + 1,
+                            )
+                            if self.apply_queued(code):
+                                self.save(code)
+                            oid = self.link(code)
+                    if t.e.pending and oid is None:
+                        self.halt(code, "엔진에 주문이 있는데 기록장 연결이 없음(전송 전 종료 추정, 수동 확인)")
+                        continue
+                    try:
+                        reason = self.broker.startup_check(code, t.e.shares, oid)
+                    except KiwoomError as e:
+                        reason = "시작 대조 조회 실패: %s" % e
+                    if reason:
+                        self.halt(code, reason)
+            self.alerts.dispatch("info", "v29 시작 (%s)\n%s" % (self.mode, self.status_line()), keyboard=True)
 
     # ---------- 설정 변경 ----------
     def apply_queued(self, code):
@@ -228,6 +289,9 @@ class Runner:
             parts.append("일일 손실 한도로 오늘 중단")
         for c, r in self.halts().items():
             parts.append("%s 중지: %s" % (c, r))
+        ast = self.alerts.status_summary()
+        if int(ast.get("consecutive_failures") or 0) > 0:
+            parts.append("⚠️ 알림 전달 실패 %d회" % ast["consecutive_failures"])
         return "상태: " + ("; ".join(parts) if parts else "정상")
 
     def _today_pnl(self, code, px):
@@ -367,6 +431,11 @@ class Runner:
         lag = v29.AUCTION_LAG if day >= v29.NXT_START else 0
         return min(hm(mk["start"]), op - 2), max(hm(mk["end"]), cl + lag + 10)
 
+    def watch_orders(self, force=False):
+        """시세 폴링과 독립적으로 미정리 주문·미반영 체결을 1회 감시한다."""
+        with self._lock:
+            return self.watcher.poll_once(force=force)
+
     def tick(self):
         """한 번 돈다. 반환: 처리한 봉 수"""
         now = self.now()
@@ -374,6 +443,7 @@ class Runner:
             self.tg.poll(0)
         except Exception as e:
             self.log("warning", "텔레그램 수신 오류: %s" % e)
+        self.alerts.flush(now=now)
         mk = self.cfg["market"]
         mins = now.hour * 60 + now.minute
         day = now.date().isoformat()
@@ -382,6 +452,8 @@ class Runner:
         if not lo <= mins < hi:
             if mins >= hi:
                 self.close_day(day)
+            if self.broker and (self.store.open_orders() or self.store.unapplied_orders()):
+                self.watch_orders()
             return 0
         for code in self.traders:
             if now.timestamp() < self.next_poll.get(code, 0):
@@ -405,30 +477,33 @@ class Runner:
             nxt = (now.replace(second=0, microsecond=0) + timedelta(minutes=1)
                    + timedelta(seconds=mk["bar_settle_s"]))
             self.next_poll[code] = nxt.timestamp()
+        if self.broker:
+            self.watch_orders()
         return n
 
     def close_day(self, day, only_code=None):
-        for code, t in self.traders.items():
-            if not t.day_open or (only_code is not None and code != only_code):
-                continue
-            if t.e.pending:
-                oid = self.link(code)
-                if self.broker and oid is not None:
-                    try:
-                        res = self.broker.settle(oid, t.e.shares)
-                    except KiwoomError as e:
-                        self.log("warning", "%s 장 마감 주문 정리 조회 실패: %s" % (code, e), code)
-                        continue
-                    if res[0] != DONE:
-                        if res[0] == HALT:
-                            self.halt(code, res[1])
-                        continue
-                    self._apply(code, (t.last_m or 0) + 1, res[1], res[2])
-                else:
-                    t.e.pending = None
-            t.end_day()
-            self.save(code, None)
-            self.log("info", "%s 장 마감 처리 %s: %d주 %d층" % (code, t.e.day, t.e.shares, len(t.e.stack)), code)
+        with self._lock:
+            for code, t in self.traders.items():
+                if not t.day_open or (only_code is not None and code != only_code):
+                    continue
+                if t.e.pending:
+                    oid = self.link(code)
+                    if self.broker and oid is not None:
+                        try:
+                            res = self.broker.settle(oid, t.e.shares)
+                        except KiwoomError as e:
+                            self.log("warning", "%s 장 마감 주문 정리 조회 실패: %s" % (code, e), code)
+                            continue
+                        if res[0] != DONE:
+                            if res[0] == HALT:
+                                self.halt(code, res[1])
+                            continue
+                        self.apply_order_result(code, oid, res[1], res[2], m=(t.last_m or 0) + 1)
+                    else:
+                        t.e.pending = None
+                t.end_day()
+                self.save(code, None)
+                self.log("info", "%s 장 마감 처리 %s: %d주 %d층" % (code, t.e.day, t.e.shares, len(t.e.stack)), code)
 
     def _apply(self, code, m, qty, px):
         t = self.traders[code]
@@ -465,51 +540,55 @@ class Runner:
         return k
 
     def step(self, code, bar, end, latest):
-        t = self.traders[code]
-        e = t.e
-        m = bar[0]
-        # 1) 직전 주문 정리
-        if e.pending:
-            if self.broker is None:
-                before = len(e.fills)
-                t.settle_sim(bar)
-                if len(e.fills) > before:
-                    f = e.fills[-1]
-                    self.log("info", "체결(가정) %s %s %d주 @%s (%s) → %d주 %d층" % (
-                        code, "매수" if f[2] == "B" else "매도", f[4], format(int(f[5]), ","), f[3], e.shares,
-                        len(e.stack)), code, notify=True)
-            else:
-                oid = self.link(code)
-                res = self.broker.settle(oid, t.e.shares) if oid is not None else (DONE, 0, 0.0)   # 연결 없음 = 보내지 않은 주문
-                if res[0] == DONE:
-                    self._apply(code, m, res[1], res[2])
-                    self.save(code, None)
+        with self._lock:
+            t = self.traders[code]
+            e = t.e
+            m = bar[0]
+            # 1) 직전 주문 정리
+            if e.pending:
+                if self.broker is None:
+                    before = len(e.fills)
+                    t.settle_sim(bar)
+                    if len(e.fills) > before:
+                        f = e.fills[-1]
+                        self.log("info", "체결(가정) %s %s %d주 @%s (%s) → %d주 %d층" % (
+                            code, "매수" if f[2] == "B" else "매도", f[4], format(int(f[5]), ","), f[3], e.shares,
+                            len(e.stack)), code, notify=True)
                 else:
-                    if res[0] == HALT:
-                        self.halt(code, res[1])
-                    t.observe(bar)
-                    self.save(code)
-                    return
-        # 2) 설정 변경 반영(미체결 없을 때)
-        if self.apply_queued(code):
-            pass
-        # 3) 판정
-        self.check_daily_loss(code, bar)
-        pend = t.decide(bar)
-        if not pend:
-            self.save(code, None)
-            return
-        if self.broker is None:
-            self.save(code, None)
-            return
-        reason = self.block_reason(code, latest)
-        oid, why = self.broker.prepare(code, pend, e.day, m, end, e.shares, reason)
-        self.save(code, oid)
-        if why:
-            if why.startswith("CONFLICT:"):
-                self.halt(code, why[9:])
-            return
-        self.broker.send(oid)
+                    oid = self.link(code)
+                    res = self.broker.settle(oid, t.e.shares) if oid is not None else (DONE, 0, 0.0)   # 연결 없음 = 보내지 않은 주문
+                    if res[0] == DONE:
+                        if oid is not None:
+                            self.apply_order_result(code, oid, res[1], res[2], m=m)
+                        else:
+                            self._apply(code, m, res[1], res[2])
+                            self.save(code, None)
+                    else:
+                        if res[0] == HALT:
+                            self.halt(code, res[1])
+                        t.observe(bar)
+                        self.save(code)
+                        return
+            # 2) 설정 변경 반영(미체결 없을 때)
+            if self.apply_queued(code):
+                pass
+            # 3) 판정
+            self.check_daily_loss(code, bar)
+            pend = t.decide(bar)
+            if not pend:
+                self.save(code, None)
+                return
+            if self.broker is None:
+                self.save(code, None)
+                return
+            reason = self.block_reason(code, latest)
+            oid, why = self.broker.prepare(code, pend, e.day, m, end, e.shares, reason)
+            self.save(code, oid)
+            if why:
+                if why.startswith("CONFLICT:"):
+                    self.halt(code, why[9:])
+                return
+            self.broker.send(oid)
 
     def block_reason(self, code, latest):
         if not latest:
@@ -518,6 +597,8 @@ class Runner:
             return "새 주문 멈춤 상태: %s" % self.store.get("paused")
         if self.store.get("day_halt") == self.now().date().isoformat():
             return "일일 손실 한도 초과로 오늘 중단"
+        if self.store.unapplied_orders(code):
+            return "체결 반영 대기 중인 주문 있음"
         h = self.halts().get(code)
         if h:
             return "종목 중지: %s" % h

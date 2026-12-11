@@ -119,7 +119,8 @@ class Round2(unittest.TestCase):
         self.fake._idx.clear()
         self.clock.set(START + timedelta(days=1))
         self.runner.tick()
-        self.assert_pending(oid, "UNKNOWN")
+        self.assert_pending(oid, "HALT")
+        self.assertIn(CODE, self.runner.halts())
         self.assertEqual(self.runner.traders[CODE].e.day, DAY)
 
     def test_unknown_order_halt_survives_restart_and_reconciles_late_evidence(self):
@@ -154,10 +155,12 @@ class Round2(unittest.TestCase):
         first = self.runner.link(CODE)
         orders = [body["stk_cd"] for _, body in self.fake.sent_orders()]
         self.assertEqual(orders, [CODE, OTHER])
-        calls = len(self.fake.calls)
+        quote_calls = sum(a == "ka10080" for a, _ in self.fake.calls)
         self.clock.set(START + timedelta(seconds=59))
         self.assertEqual(self.runner.tick(), 0)
-        self.assertEqual(len(self.fake.calls), calls)
+        # Quote polling respects next_poll schedule while independent watcher checks open orders without cancelling.
+        self.assertEqual(sum(a == "ka10080" for a, _ in self.fake.calls), quote_calls)
+        self.assertEqual(sum(a == "kt10003" for a, _ in self.fake.calls), 0)
         self.clock.set(START + timedelta(minutes=1))
         self.assertEqual(self.runner.tick(), 2)
         self.assertEqual(self.runner.link(CODE), first)

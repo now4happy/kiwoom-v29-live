@@ -59,6 +59,23 @@ def parse_new_symbol(text):
     return {"code": p[0], "seed": int(p[1]), "etf": p[2] == "ETF", "market": p[3]}
 
 
+def verify_tg_response(res):
+    """Telegram sendMessage 응답 검증: ok=True 와 result.message_id 존재 여부를 모두 확인한다."""
+    if not isinstance(res, dict):
+        return False, None, "empty or non-JSON Telegram response"
+    if res.get("ok") is not True:
+        code = res.get("error_code")
+        desc = res.get("description") or "ok=false"
+        return False, None, "Telegram API ok=false (%s %s)" % (code or "", desc)
+    result = res.get("result")
+    if not isinstance(result, dict):
+        return False, None, "missing Telegram result object"
+    msg_id = result.get("message_id")
+    if msg_id is None or msg_id == "" or isinstance(msg_id, bool):
+        return False, None, "missing Telegram result.message_id"
+    return True, str(msg_id), None
+
+
 class Telegram:
     def __init__(self, tcfg, store, log, transport=None, clock=time.time, prefix=""):
         self.cfg, self.s, self.log, self.clock = tcfg, store, log, clock
@@ -76,20 +93,27 @@ class Telegram:
         self._transport = transport or self._http
         self.prefix = prefix
         self.handlers = None            # runner 연결
+        self.last_error = None
 
     def _http(self, method, payload, timeout):
         req = urllib.request.Request(API % (self._token, method), data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+            raw = r.read().decode("utf-8")
+            if not raw.strip():
+                raise ValueError("empty Telegram HTTP response")
+            return json.loads(raw)
 
     def _call(self, method, payload, timeout=10):
+        self.last_error = None
         if not self.enabled:
+            self.last_error = "telegram disabled"
             return None
         try:
             return self._transport(method, payload, timeout)
         except Exception as e:           # 알림 실패가 매매를 멈추지 않게. 토큰이 든 URL 은 남기지 않는다
             code = getattr(e, "code", None)
+            self.last_error = "%s %s" % (type(e).__name__, code or e)
             if method == "getUpdates" and code == 409:
                 self.poll_ok = False
                 self.log("error", "텔레그램 getUpdates 409 충돌: 같은 봇 토큰을 다른 프로그램이 쓰는 중. "
@@ -107,6 +131,15 @@ class Telegram:
             p["reply_markup"] = REPLY_KEYBOARD
         self.log("info", "[TG] " + text.replace("\n", " | ")[:300])
         return self._call("sendMessage", p)
+
+    def send_verified(self, text, inline=None, keyboard=False):
+        """전송 결과까지 검증한다. -> (ok, message_id, error)"""
+        if not self.enabled:
+            return False, None, "telegram disabled"
+        res = self.send(text, inline=inline, keyboard=keyboard)
+        if res is None:
+            return False, None, self.last_error or "telegram transport failed"
+        return verify_tg_response(res)
 
     def panel_buttons(self):
         on = self.handlers.trading_on()

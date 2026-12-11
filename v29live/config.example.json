@@ -31,7 +31,17 @@
     "min_cash_reserve_krw": 0,
     "unknown_order_grace_bars": 3,
     "cancel_wait_bars": 3,
-    "unknown_order_link": "halt"
+    "unknown_order_link": "halt",
+    "watch_interval_s": 15,
+    "order_cancel_after_s": 180,
+    "quote_error_cancel_after_s": 60,
+    "unknown_order_timeout_s": 180,
+    "cancel_wait_timeout_s": 180,
+    "query_failure_alert_s": 60,
+    "alert_retry_interval_s": 30,
+    "alert_failure_escalate_count": 3,
+    "alert_fallback_webhook": "",
+    "alert_fallback_log_path": ""
   },
   "exclude_symbols": [],
   "telegram": {

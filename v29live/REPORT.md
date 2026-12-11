@@ -338,3 +338,49 @@ Muse confirmed the engine source hash against the local extract. The UTC GCP run
 2. **취소 의도 기록 뒤 `kt10003` 전송 전 종료: HALT + 즉시 알림 유지, 자동 재취소 안 함.** 중복 취소가 오류로만 끝나는지는 실제 키움 모의 서버에서 확인되지 않았습니다. 코드 변경 없음. 기존 시험(`partial_fill_cancel_intent_before_post`)과 기본 설정 시험으로 확인했습니다.
 
 시험 근거는 VERIFY.md "정책 결정 2개 (2026-12-11)"에 있습니다.
+
+## 15. 독립 취소 감시 및 알림 전달 감시 (2026-12-11, item 68)
+
+시세 조회(`ka10080` `minute_bars()`) 장애·지연·결측과 무관하게 미정리 주문을 실제 경과 시간 기준으로 감시·취소·중단하고, 텔레그램 전달 실패를 추적·대체 전파하도록 구조를 확장했습니다.
+
+### 구조 및 모듈
+
+- **`v29live/watcher.py` (`CancelWatcher`)**: `Runner.tick()` 내부(시세 폴링 뒤, 장외 미정리 주문 잔존 시 포함) 및 단독 메서드(`Runner.watch_orders()`, `CancelWatcher.poll_once()`)로 실행됩니다. 시세 폴링 주기(`next_poll`)나 `minute_bars()` 성공 여부에 의존하지 않고 `ka10075`(미체결), `ka10076`(체결), `kt00007`(주문이력), `kt00018`(보유)를 직접 대조합니다.
+- **`v29live/alerts.py` (`AlertDispatcher`) + `v29live/telegram_bot.py` (`verify_tg_response`, `send_verified`)**:
+  - 텔레그램 HTTP 200 응답이라도 `{"ok": true}` 및 `result.message_id` 존재 여부를 모두 검증합니다(`ok: false`, 빈 응답, 비정상 JSON, `message_id` 누락은 전달 실패로 기록).
+  - SQLite `alerts` 아웃박스 테이블에 모든 알림을 영속 저장하고 실패 횟수·연속 실패·최초 실패 시각(`kv.alert_stats`)을 추적해 주기적으로 재시도(`alerts.flush()`)합니다.
+  - 전달 실패 또는 임계치 도달 시 독립 대체 경로(`CRITICAL` 로그 싱크 `v29live.alert`, 설정 가능한 `risk.alert_fallback_webhook`, `risk.alert_fallback_log_path`, 테스트용 `fallback_sink`)로 즉시/상향 전파하고 `Runner.status_line()`에 경고를 노출합니다.
+
+### 설정 항목 (`config.py` / `config.example.json` `risk.*`)
+
+| 키 | 뜻 | 기본값 |
+|---|---|---|
+| `watch_interval_s` | 독립 감시기 폴링 간격(초) | 15 |
+| `order_cancel_after_s` | 시세 정상일 때 `ACCEPTED` 주문 취소 대기 상한(초, 거래량 0 공백 흡수) | 180 |
+| `quote_error_cancel_after_s` | `minute_bars()` 오류 발생 시 `ACCEPTED` 주문 취소 기준(초) | 60 |
+| `unknown_order_timeout_s` | `SENDING`/`UNKNOWN`/`HALT`(주문번호 없음) 경과 시간 한도(초) | 180 |
+| `cancel_wait_timeout_s` | `CANCELING` 취소 확인 경과 시간 한도(초) | 180 |
+| `query_failure_alert_s` | 주문 조회 연속 실패 알림 임계 시간(초) | 60 |
+| `alert_retry_interval_s` | 실패 알림 재시도 간격(초) | 30 |
+| `alert_failure_escalate_count` | 연속 알림 실패 시 상향 경고 기준 횟수 | 3 |
+| `alert_fallback_webhook` | 텔레그램 실패 시 호출할 대체 Webhook URL (`http://`/`https://`) | `""` |
+| `alert_fallback_log_path` | 텔레그램 실패 시 JSONL 기록할 대체 로그 파일 경로 | `""` |
+
+### SQLite 스키마 추가 및 마이그레이션 (`v29live/store.py`)
+
+- `orders` 추가 열(`Store.__init__`에서 기존 DB 무손실 자동 마이그레이션):
+  `last_watch_at`, `watch_deadline_at`, `settled_at`, `applied_at`, `query_fail_since`, `query_fail_count`
+- `alerts` 테이블 신설:
+  `id`, `created_at`, `code`, `level`, `dedup_key`, `msg`, `status`, `attempts`, `last_attempt_at`, `next_retry_at`, `delivered_at`, `message_id`, `last_error`, `fallback_sent_at`, `fallback_status`
+- 프로세스 재시작 시 `submitted_at`, `cancel_at`, `watch_deadline_at`, `query_fail_since`, `halts`, `alerts` 아웃박스를 모두 DB에서 복원하므로 재시작으로 경과 시간이나 기한이 초기화되지 않습니다.
+
+### 단일 소유권·원자적 상태 전이 및 원장 불일치 방지
+
+- **프로세스 내 상호배제**: `Runner._lock` (`threading.RLock`)을 `Broker`, `CancelWatcher`, `Store`(`check_same_thread=False` + 재진입 `_Tx` savepoint)가 공유해 `Runner.step()`, `Runner.close_day()`, `CancelWatcher.poll_once()`가 동일 주문을 동시에 정리하거나 중복 취소하지 못합니다.
+- **원자적 SQLite CAS 전이**:
+  - `Store.mark_submitting`: `SENDING` → `submitted_at` 기록(1회만 전송).
+  - `Store.claim_cancel`: `ACCEPTED` + `cancel_at is null` → `CANCELING` + `cancel_at` 기록 후에만 `kt10003` 취소 전송.
+  - `Store.mark_done`: 미정리 상태에서 `DONE` + `filled_qty` + `avg_px` + `settled_at` 원자 확정.
+  - `Store.mark_applied` + `Runner.apply_order_result`: `DONE` & `applied_at is null`일 때만 `Trader.apply_result()`를 최대 1회 반영하고 동일 트랜잭션으로 `link:<code>`를 해제합니다.
+- **불명 시 자동 재취소 금지 및 HALT**: `client.cancel()`이 `OrderUnknown`을 내거나 취소·체결 상태가 불명확하거나 벽시계 기한(`watch_deadline_at` / 총 미정리 예산 ≤ 360초)이 만료되면 자동 재취소 없이 즉시 `HALT`로 전환하고 해당 종목 신규 주문을 차단하며 즉시 경보를 발송합니다.
+

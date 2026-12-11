@@ -277,18 +277,20 @@ class DelayCancelClock(Base):
                 self.assertEqual(self.at(t), 0)
         self.assertEqual(self.runner.errors, 3)
         self.assertIsNone(self.runner.store.get("paused"))       # below max_consecutive_errors=5
-        self.assertEqual(self.count(self.fake, "kt10003"), 0)    # no new bar -> no settle -> no cancel
+        # Item 68: independent CancelWatcher cancels and settles despite minute_bars outage/stall.
+        self.assertEqual(self.count(self.fake, "kt10003"), 1)
         self.assertEqual(len(self.fake.sent_orders()), 1)
         order = self.runner.store.order(self.first)
-        self.assertEqual(order["state"], "ACCEPTED")
-        self.assertIsNone(order["cancel_at"])
-        self.assertGreater(self.fake.orders["0001001"]["remain"], 0)   # still live at Kiwoom after 303 s
+        self.assertEqual(order["state"], "DONE")
+        self.assertEqual(order["cancel_at"], "2025-06-02T09:10:06+09:00")
+        self.assertEqual(self.fake.orders["0001001"]["remain"], 0)
+        self.assertIsNone(self.runner.link(CODE))
         with patch.object(self.runner.client, "minute_bars", side_effect=KiwoomError("RemoteDisconnected")):
             for t in ("09:13:06", "09:14:06"):
                 self.at(t)
         self.assertEqual(self.runner.store.get("paused"), "API 오류 5회 연속")
-        self.assertEqual(self.count(self.fake, "kt10003"), 0)
-        timeline(self.runner, self.fake, "item3 A: 63s+ delay and 5 poll failures, no new bar")
+        self.assertEqual(self.count(self.fake, "kt10003"), 1)
+        timeline(self.runner, self.fake, "item3 A: 63s+ delay and 5 poll failures, independent cancel")
 
     def test_b1_delay_63s_then_new_bar(self):
         self.at("09:08:06")                                       # bar 548 (end 09:08:00) now complete
@@ -306,10 +308,12 @@ class DelayCancelClock(Base):
         with patch.object(self.runner.client, "minute_bars", side_effect=KiwoomError("timeout")):
             self.at("09:08:03")
             self.at("09:09:03")
-        self.assertEqual(self.count(self.fake, "kt10003"), 0)
+        # Item 68: independent CancelWatcher cancels at 09:08:03 (60 s quote-error window) without waiting for bars.
+        self.assertEqual(self.count(self.fake, "kt10003"), 1)
         self.assertEqual(self.at("09:10:03"), 3)                  # bars 548, 549, 550 arrive together
         order = self.runner.store.order(self.first)
-        self.assertEqual(order["cancel_at"], "2025-06-02T09:10:03+09:00")      # held 180 s
+        self.assertEqual(order["state"], "DONE")
+        self.assertEqual(order["cancel_at"], "2025-06-02T09:08:03+09:00")
         rows = timeline(self.runner, self.fake, "item3 B2: 2 poll failures then 3 catch-up bars")
         blocked = [r for r in rows if r["state"] == "BLOCKED"]
         self.assertEqual([r["bar_end"][-8:] for r in blocked], ["09:08:00", "09:09:00"])

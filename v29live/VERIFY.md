@@ -433,3 +433,27 @@ python -X utf8 -m pytest -q                                  # 94 passed, 1 skip
 
 - 건너뛴 1개는 이전과 같은 `RealDataRepro.test_475050_fills_byte_identical`(`V29_REPRO_CSV` 없음).
 - 추적 Python 파일 22개 `ast.parse(..., feature_version=(3, 10))` 통과. 전체 추적 파일 `detect-secrets` 1.5.0 결과 0건, 개인 Windows 경로 0건. 시험 계좌번호는 가짜 `0000000001`뿐입니다.
+
+## 독립 취소 감시 구현 검증 (2026-12-11, item 68)
+
+범위: 세라핀 의견(시세 폴링과 독립적인 미정리 주문·취소 감시, 실경과 시간 기준 및 재시작 복원, 단일 소유권·원자적 상태 전이, 응답/체결 불명 시 HALT 및 재취소 금지, 알림 전달 검증 및 독립 대체 경로) 구현 및 가짜 키움 장애 주입 검증. 실전·모의 주문 0건, 키움/텔레그램 실서버 네트워크 호출 0회, 서버 적용 없음.
+
+### 작업 분장
+- `claude` 미로그인(`notSignedIn`), `codex` 사용량 한도 도달(`usageLimitReached`), `cursor` 요금제 한도·`grok` 세션 만료 상태에서 가용한 `antigravity`의 서로 독립된 별도 오르카 워커 3개로 구현·테스트 작성·교차 검증을 순차 분할 진행함.
+- 구현 (Worker 1, `ctx_e9a46f03fca5`): `v29live/watcher.py`, `v29live/alerts.py`, `v29live/broker.py`, `v29live/runner.py`, `v29live/store.py`, `v29live/telegram_bot.py`, `v29live/config.py`, `v29live/config.example.json`, `v29live/REPORT.md` 및 기존 시세 종속 단언 최소 조정(`tests/test_round2.py`, `tests/test_round3_items134.py`). `v29live/engine_v29.py` 무변경.
+- 테스트 작성 (Worker 2, `ctx_f8190aad3ed2`): `v29live/tests/test_cancel_watcher.py` 신규 작성(운영 코드·`VERIFY.md` 미수정).
+- 읽기 전용 교차 검증 (Worker 3, `ctx_a472a13b7b33`): 전체 요구사항 대비 라인 단위 감사 및 재실행(`VERDICT: PASS`).
+
+### 코드 변경 요약
+- `watcher.py` (`CancelWatcher`) / `runner.py` / `broker.py`: `minute_bars()` 및 `next_poll`과 무관하게 `Runner.tick()` 및 `watch_orders()`가 미정리 주문(`ka10075`·`ka10076`·`kt00007`·`kt00018`)을 감시. 시세 장애 시 단축 대기(`quote_error_cancel_after_s`), 조회 실패 지속 알림(`query_failure_alert_s`), 경과 시간 초과 시 자동 재취소 없이 `HALT` 및 신규 주문 차단.
+- `store.py` / `broker.py`: `submitted_at`, `cancel_at`, `last_watch_at`, `watch_deadline_at`, `settled_at`, `applied_at`, `query_fail_since`, `query_fail_count` 영속화 및 재시작 복원. `Runner._lock`(`RLock`) + SQLite CAS(`mark_submitting`, `claim_cancel`, `mark_done`, `mark_applied`, `claim_halt`) 및 `apply_order_result()` 원자 반영으로 중복 취소·중복 반영·원장 불일치 방지.
+- `alerts.py` (`AlertDispatcher`) / `telegram_bot.py`: `ok is True` 및 유효 `result.message_id` 확인(`send_verified`), SQLite `alerts` 아웃박스·`alert_stats` 기반 재시도, 실패 지속·중대 경보 시 독립 대체 알림 경로(`alert_fallback_webhook`, `alert_fallback_log_path`, `fallback_sink`, `v29live.alert` 치명 로그)로 에스컬레이션.
+
+### 가짜 키움 주입 시험 및 오프라인 검증
+- 대상 시나리오 (`v29live/tests/test_cancel_watcher.py`, 17건): ① 시세 장애·무봉 지연 중 독립 취소/정산 및 시간 초과 HALT, ② 주문 조회 장애 지속 알림·복구·초과 HALT(재취소 0건), ③ 텔레그램 전송 실패(`Exception`/HTTP 500/`ok:false`/재시작 유지) 시 `FAILED` 기록·대체 경로 에스컬레이션·복구 후 `flush()` 완료, ④ 부분체결·취소 경합 및 불일치 시 HALT·원장 일치, ⑤ 취소 직전·직후 및 반영 전 `BaseException` 강제 종료 후 기한 복원·중복 취소 0건·이중 반영 0건, ⑥ `Runner`·`CancelWatcher` 스레드 동시 경합, ⑦ Python 3.10 AST 검사.
+- 최종 실행 결과 (커밋 직전 재확인, 외부 소켓 차단·오프라인 환경):
+  - `python -X utf8 -m unittest v29live.tests.test_cancel_watcher -v`: **17건 실행 / 17건 통과 (`OK`, 6.521s)**
+  - `python -X utf8 -m unittest discover -s v29live/tests -t . -v`: **112건 실행 / 111건 통과, 1건 건너뜀 (`OK (skipped=1)`, 154.451s)** — 건너뛴 1건은 `V29_REPRO_CSV` 미설정 시 기본 스킵되는 `RealDataRepro.test_475050_fills_byte_identical`
+  - Python 3.10 AST (`ast.parse(..., feature_version=(3, 10))`): **25개 `.py` 파일 전부 통과 (`AST_3_10_OK:25`)**
+  - `engine_v29.py` SHA-256 `B8397FECC0952AC7BE36E3CCA4ADFFE98AC489D06C7F5A56BEF02D341A4AD6B3` 무변경, 비밀값·개인 경로 검출 0건, 실전·모의 주문 0건.
+

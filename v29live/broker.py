@@ -8,7 +8,8 @@
   다른 프로그램(매직스플릿)·수동 주문과 겹친 것으로 보고 그 종목 주문을 멈춘다.
 """
 import re
-from datetime import datetime
+import threading
+from datetime import datetime, timedelta
 from math import isfinite
 
 from .kiwoom_client import KST, KiwoomError, OrderRejected, OrderUnknown
@@ -18,6 +19,16 @@ DONE, WAIT, HALT = "done", "wait", "halt"
 SUBMIT_WINDOW_S = 10
 RECOVERY_CONFLICT = "CONFLICT:"
 REST_CHANNELS = {"REST API", "RESTAPI"}
+
+
+def parse_ts(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+        return dt.replace(tzinfo=KST) if dt.tzinfo is None else dt.astimezone(KST)
+    except ValueError:
+        return None
 
 
 def candidate_time(ymd, value):
@@ -41,48 +52,88 @@ def _no(x):
 
 
 class Broker:
-    def __init__(self, client, store, cfg, log, now):
+    def __init__(self, client, store, cfg, log, now, lock=None):
         self.c, self.s, self.cfg, self.log, self.now = client, store, cfg, log, now
         self.mode = cfg["mode"]
         self.account_no = (cfg.get("account_no") or "").replace("-", "")
         self.account = "%s(%s)" % (cfg.get("account_label") or "계좌", "real" if self.mode == "real" else "mock")
+        self._lock = lock or threading.RLock()
 
     def _ts(self):
         return self.now().isoformat(timespec="seconds")
 
+    def unknown_deadline(self, o):
+        risk = self.cfg["risk"]
+        timeout_s = float(risk.get("unknown_order_timeout_s", 180))
+        ref = parse_ts(o.get("submitted_at")) or parse_ts(o.get("created_at"))
+        cands = []
+        if ref is not None:
+            cands.append(ref + timedelta(seconds=timeout_s))
+        persisted = parse_ts(o.get("watch_deadline_at"))
+        if persisted is not None:
+            cands.append(persisted)
+        return min(cands) if cands else None
+
+    def cancel_deadline(self, o):
+        risk = self.cfg["risk"]
+        cancel_wait_s = float(risk.get("cancel_wait_timeout_s", 180))
+        total_budget_s = float(risk.get("unknown_order_timeout_s", 180)) + cancel_wait_s
+        sub = parse_ts(o.get("submitted_at")) or parse_ts(o.get("created_at"))
+        can = parse_ts(o.get("cancel_at"))
+        cands = []
+        if can is not None:
+            cands.append(can + timedelta(seconds=cancel_wait_s))
+        if sub is not None:
+            cands.append(sub + timedelta(seconds=total_budget_s))
+        persisted = parse_ts(o.get("watch_deadline_at"))
+        if persisted is not None:
+            cands.append(persisted)
+        return min(cands) if cands else None
+
+    def _total_budget_deadline_iso(self, o, base_dt):
+        risk = self.cfg["risk"]
+        cancel_wait_s = float(risk.get("cancel_wait_timeout_s", 180))
+        total_budget_s = float(risk.get("unknown_order_timeout_s", 180)) + cancel_wait_s
+        sub = parse_ts(o.get("submitted_at")) or parse_ts(o.get("created_at")) or base_dt
+        dl = min(base_dt + timedelta(seconds=cancel_wait_s), sub + timedelta(seconds=total_budget_s))
+        return dl.isoformat(timespec="seconds")
+
     # ---------- 주문 전 ----------
     def prepare(self, code, od, day, m, quote_end, own_qty, blocked_reason=None):
         """-> (order_id, None) 보낼 준비 완료 / (order_id, 사유) 보내지 않음(BLOCKED 로 기록)."""
-        side = od[0]
-        price = int(od[1])
-        qty = od[2] if side == "B" else sum(x.q for x in od[2])
-        reason = blocked_reason or self.s.get("halts", {}).get(code)
-        if not reason and self.s.open_orders(code):
-            reason = "미정리 주문이 남아 있음"
-        info = ""
-        if not reason:
-            age = (self.now() - quote_end).total_seconds()
-            if age > self.cfg["market"]["max_quote_age_s"] or age < -5:
-                reason = "오래된 시세 (%.0f초)" % age
-        if not reason:
-            try:
-                reason, info = self._checks(code, side, qty, price, own_qty)
-            except KiwoomError as e:
-                reason = "주문 전 조회 실패: %s" % e
-        if not reason:
-            # Broker reads (and their retries) take time: the quote must still be fresh when the order is sent.
-            age = (self.now() - quote_end).total_seconds()
-            if age > self.cfg["market"]["max_quote_age_s"]:
-                reason = "주문 전 조회 중 시세가 오래됨 (%.0f초)" % age
-        state = "BLOCKED" if reason else "SENDING"
-        oid = self.s.new_order(code, side, qty, price, state, self._ts(), day, m, self.mode, reason or info)
-        if reason:
-            self.log("warning", "[ORDER-SKIP] %s %s %s주 @%s: %s" % (code, side, qty, price, reason))
-        else:
-            self.log("info", "[ORDER-PRE] mode=%s 계좌=%s 종목=%s %s %s주 지정가 %s원 봉=%s %02d:%02d 시각=%s %s" % (
-                self.mode, self.account, code, "매수" if side == "B" else "매도", qty, format(price, ","),
-                day, m // 60, m % 60, self._ts(), info))
-        return oid, reason
+        with self._lock:
+            side = od[0]
+            price = int(od[1])
+            qty = od[2] if side == "B" else sum(x.q for x in od[2])
+            reason = blocked_reason or self.s.get("halts", {}).get(code)
+            if not reason and self.s.open_orders(code):
+                reason = "미정리 주문이 남아 있음"
+            if not reason and self.s.unapplied_orders(code):
+                reason = "체결 반영 대기 중인 주문이 남아 있음"
+            info = ""
+            if not reason:
+                age = (self.now() - quote_end).total_seconds()
+                if age > self.cfg["market"]["max_quote_age_s"] or age < -5:
+                    reason = "오래된 시세 (%.0f초)" % age
+            if not reason:
+                try:
+                    reason, info = self._checks(code, side, qty, price, own_qty)
+                except KiwoomError as e:
+                    reason = "주문 전 조회 실패: %s" % e
+            if not reason:
+                # Broker reads (and their retries) take time: the quote must still be fresh when the order is sent.
+                age = (self.now() - quote_end).total_seconds()
+                if age > self.cfg["market"]["max_quote_age_s"]:
+                    reason = "주문 전 조회 중 시세가 오래됨 (%.0f초)" % age
+            state = "BLOCKED" if reason else "SENDING"
+            oid = self.s.new_order(code, side, qty, price, state, self._ts(), day, m, self.mode, reason or info)
+            if reason:
+                self.log("warning", "[ORDER-SKIP] %s %s %s주 @%s: %s" % (code, side, qty, price, reason))
+            else:
+                self.log("info", "[ORDER-PRE] mode=%s 계좌=%s 종목=%s %s %s주 지정가 %s원 봉=%s %02d:%02d 시각=%s %s" % (
+                    self.mode, self.account, code, "매수" if side == "B" else "매도", qty, format(price, ","),
+                    day, m // 60, m % 60, self._ts(), info))
+            return oid, reason
 
     def _checks(self, code, side, qty, price, own_qty):
         opens = [o for o in self.c.open_orders() if o["code"] == code]
@@ -110,22 +161,30 @@ class Broker:
 
     # ---------- 전송 ----------
     def send(self, oid):
-        o = self.s.order(oid)
-        if not self.s.mark_submitting(oid, self._ts()):
-            return self.s.order(oid)["state"]
-        try:
-            ord_no = self.c.limit_order(o["side"], o["code"], int(o["qty"]), int(o["price"]))
-        except OrderRejected as e:
-            self.s.update_order(oid, state="REJECTED", note=str(e))
-            self.log("error", "[ORDER-REJECTED] #%s %s: %s" % (oid, o["code"], e))
-            return "REJECTED"
-        except OrderUnknown as e:
-            self.s.update_order(oid, state="UNKNOWN", note=str(e))
-            self.log("error", "[ORDER-UNKNOWN] #%s %s: %s (재전송하지 않고 조회로 확인)" % (oid, o["code"], e))
-            return "UNKNOWN"
-        self.s.update_order(oid, state="ACCEPTED", ord_no=ord_no)
-        self.log("info", "[ORDER-ACCEPTED] #%s %s 주문번호 %s" % (oid, o["code"], ord_no))
-        return "ACCEPTED"
+        with self._lock:
+            o = self.s.order(oid)
+            now_dt = self.now()
+            now_ts = now_dt.isoformat(timespec="seconds")
+            if not self.s.mark_submitting(oid, now_ts):
+                return self.s.order(oid)["state"]
+            o = self.s.order(oid)
+            try:
+                ord_no = self.c.limit_order(o["side"], o["code"], int(o["qty"]), int(o["price"]))
+            except OrderRejected as e:
+                self.s.update_order(oid, state="REJECTED", note=str(e))
+                self.log("error", "[ORDER-REJECTED] #%s %s: %s" % (oid, o["code"], e))
+                return "REJECTED"
+            except OrderUnknown as e:
+                dl = (now_dt + timedelta(seconds=float(self.cfg["risk"].get("unknown_order_timeout_s", 180)))).isoformat(
+                    timespec="seconds"
+                )
+                self.s.update_order(oid, state="UNKNOWN", note=str(e), watch_deadline_at=dl)
+                self.log("error", "[ORDER-UNKNOWN] #%s %s: %s (재전송하지 않고 조회로 확인)" % (oid, o["code"], e))
+                return "UNKNOWN"
+            dl = self._total_budget_deadline_iso(o, now_dt)
+            self.s.update_order(oid, state="ACCEPTED", ord_no=ord_no, watch_deadline_at=dl)
+            self.log("info", "[ORDER-ACCEPTED] #%s %s 주문번호 %s" % (oid, o["code"], ord_no))
+            return "ACCEPTED"
 
     def _unknown_candidates(self, order, ymd, opens, hist, mine):
         """Match by order number, requiring consistent identity across all available observations.
@@ -177,128 +236,212 @@ class Broker:
         return candidates, conflicts
 
     # ---------- 다음 봉: 정리 ----------
-    def settle(self, oid, own_qty):
-        """-> (DONE, qty, avg_px) / (WAIT, 사유) / (HALT, 사유)"""
-        o = self.s.order(oid)
-        st = o["state"]
-        if st in ("BLOCKED", "REJECTED"):
-            return DONE, 0, 0.0
-        if st == "HALT" and (o["note"] or "").startswith(RECOVERY_CONFLICT):
-            return HALT, o["note"][len(RECOVERY_CONFLICT):]
-        if st == "DONE":
-            return DONE, int(o["filled_qty"] or 0), float(o["avg_px"] or 0)
-        checks = int(o["checks"] or 0) + 1
-        self.s.update_order(oid, checks=checks)
-        risk = self.cfg["risk"]
-        unknown = st in ("SENDING", "UNKNOWN", "HALT", "NOT_FOUND")
-        limit = risk["unknown_order_grace_bars"]
-        if not unknown:
-            limit += risk["cancel_wait_bars"]
-
-        def unresolved(reason, force_halt=False):
-            if force_halt or checks >= limit:
-                if unknown and not self.s.order(oid)["ord_no"]:
-                    self.s.update_order(oid, state="HALT")
-                return HALT, reason
-            return WAIT, reason
-
-        ymd = (o["bar_day"] or o["created_at"][:10]).replace("-", "")
-        try:
-            if unknown:
-                opens = self.c.open_orders()
-                hist = self.c.order_history(ymd)
-                mine = self.s.known_ord_nos()
-                cand, conflicts = self._unknown_candidates(o, ymd, opens, hist, mine)
-                foreign_opens = {_no(row["ord_no"]) for row in opens
-                                 if row["code"] == o["code"] and _no(row["ord_no"]) not in mine}
-                # Any other order of this account on the managed symbol today (not ours, not a cancel of ours)
-                # breaks the operating rule that managed symbols are not shared, so ownership cannot be inferred.
-                foreign_hist = {_no(row["ord_no"]) for row in hist
-                                if row["code"] == o["code"] and _no(row["ord_no"]) not in mine
-                                and _no(row.get("orig")) not in mine}
-                # Unconfirmed open rows may represent an order missing from history.
-                # Wait for history if a single plausible open row is still propagating.
-                overlap = len(cand.keys() | foreign_opens | foreign_hist) > 1
-                if conflicts or overlap:
-                    reason = "응답 불명 주문의 식별 정보 불일치·누락 또는 외부 주문 중복"
-                    self.s.update_order(oid, state="HALT", note=RECOVERY_CONFLICT + reason)
-                    return HALT, reason
-                if cand and self.cfg["risk"].get("unknown_order_link", "halt") == "halt":
-                    reason = ("응답 불명 주문 후보 1건(주문번호 %s): 자동 연결 꺼짐(risk.unknown_order_link=halt), "
-                              "수동 확인" % next(iter(cand.values())))
-                    self.s.update_order(oid, state="HALT", note=RECOVERY_CONFLICT + reason)
-                    return HALT, reason
-                if len(cand) != 1:
-                    fills = self.c.fills()
-                    holding, _ = self.c.holdings().get(o["code"], (0, None))
-                    unmatched = sum(f["code"] == o["code"] and _no(f["ord_no"]) not in mine for f in fills)
-                    return unresolved("응답 불명 주문 후보 %d건, 미연결 체결 %d건, 보유 %d/DB %d주"
-                                      % (len(cand), unmatched, holding, own_qty),
-                                      force_halt=holding != own_qty or unmatched > 0 or not o["submitted_at"])
-                ord_no = next(iter(cand.values()))
-                self.s.update_order(oid, state="ACCEPTED", ord_no=ord_no,
-                                    note="응답 불명 -> 조회로 주문번호 확인")
-                self.log("warning", "[ORDER-FOUND] #%s 주문번호 %s" % (oid, ord_no))
-                o = self.s.order(oid)
-
-            if o["state"] == "ACCEPTED":
-                # Persist intent before the non-idempotent cancel request.
-                self.s.update_order(oid, state="CANCELING", cancel_at=self._ts())
-                self.log("info", "[CANCEL-SEND] #%s %s 주문번호 %s 시각=%s 제출=%s" % (
-                    oid, o["code"], o["ord_no"], self._ts(), o["submitted_at"]))
-                try:
-                    self.c.cancel(o["code"], o["ord_no"])
-                except (OrderRejected, OrderUnknown) as e:
-                    self.s.update_order(oid, note=_join(o["note"], str(e)))
-
+    def check_accepted_before_cancel(self, oid, own_qty):
+        """60초 만료 전 ACCEPTED 주문 비파괴 감시: 완전체결 확인 시만 DONE, 아니면 ACCEPTED 유지."""
+        with self._lock:
+            o = self.s.order(oid)
+            if not o or o["state"] != "ACCEPTED":
+                return None
+            now_dt = self.now()
+            now_ts = now_dt.isoformat(timespec="seconds")
+            self.s.update_order(oid, last_watch_at=now_ts)
             no = _no(o["ord_no"])
-            opens = self.c.open_orders()
-            if any(_no(r["ord_no"]) == no for r in opens):
-                return unresolved("취소 확인 대기 (주문번호 %s)" % o["ord_no"])
-            fills = [f for f in self.c.fills() if _no(f["ord_no"]) == no]
-            if any(f["code"] != o["code"] or not f["qty"] or not isfinite(f["price"]) or f["price"] <= 0
-                   for f in fills):
-                return unresolved("유효하지 않은 체결 내역", force_halt=True)
-            qty = sum(f["qty"] for f in fills)
-            amt = sum(f["qty"] * f["price"] for f in fills)
-            hist = [h for h in self.c.order_history(ymd) if _no(h["ord_no"]) == no]
-            if not hist:
-                return unresolved("주문이력(kt00007)에 일치하는 주문 없음")
-            if any(h["code"] != o["code"] or h["side"] != o["side"] or h["qty"] != o["qty"]
-                   or h["remain"] != 0 or h["filled"] != qty for h in hist):
-                return unresolved("주문이력 잔량·체결수량 대조 대기 (ka10076 %s주)" % qty)
-            if qty > o["qty"]:
-                return unresolved("주문 수량을 초과한 체결 내역", force_halt=True)
-            holding, _ = self.c.holdings().get(o["code"], (0, None))
-            expected = own_qty + (qty if o["side"] == "B" else -qty)
-            if holding != expected:
-                return unresolved("체결 반영 후 예상 보유 %d주 / 키움 보유 %d주" % (expected, holding))
-        except KiwoomError as e:
-            return unresolved("주문 대조 조회 실패: %s" % e)
-        avg = amt / qty if qty else 0.0
-        self.s.update_order(oid, state="DONE", filled_qty=qty, avg_px=avg)
-        if 0 < qty < o["qty"]:
-            self.log("warning", "[PARTIAL] #%s %s %s/%s주 체결 @%.2f" % (oid, o["code"], qty, o["qty"], avg))
-        return DONE, qty, avg
+            ymd = (o["bar_day"] or o["created_at"][:10]).replace("-", "")
+            try:
+                opens = self.c.open_orders()
+                if any(_no(r["ord_no"]) == no for r in opens):
+                    self.s.update_order(oid, query_fail_count=0, query_fail_since=None)
+                    return WAIT, "체결 대기 중 (주문번호 %s)" % o["ord_no"]
+                fills = [f for f in self.c.fills() if _no(f["ord_no"]) == no]
+                if any(f["code"] != o["code"] or not f["qty"] or not isfinite(f["price"]) or f["price"] <= 0
+                       for f in fills):
+                    self.s.update_order(oid, query_fail_count=0, query_fail_since=None)
+                    return WAIT, "유효하지 않은 체결 내역 확인 대기"
+                qty = sum(f["qty"] for f in fills)
+                amt = sum(f["qty"] * f["price"] for f in fills)
+                hist = [h for h in self.c.order_history(ymd) if _no(h["ord_no"]) == no]
+                if not hist or any(h["code"] != o["code"] or h["side"] != o["side"] or h["qty"] != o["qty"]
+                                   or h["remain"] != 0 or h["filled"] != qty for h in hist):
+                    self.s.update_order(oid, query_fail_count=0, query_fail_since=None)
+                    return WAIT, "주문이력 확정 대기 (주문번호 %s)" % o["ord_no"]
+                if qty > o["qty"]:
+                    return HALT, "주문 수량을 초과한 체결 내역"
+                holding, _ = self.c.holdings().get(o["code"], (0, None))
+                expected = own_qty + (qty if o["side"] == "B" else -qty)
+                if holding != expected:
+                    self.s.update_order(oid, query_fail_count=0, query_fail_since=None)
+                    return WAIT, "보유수량 반영 대기 (%d/%d)" % (expected, holding)
+            except KiwoomError as e:
+                fail_count = int(o.get("query_fail_count") or 0) + 1
+                fail_since = o.get("query_fail_since") or now_ts
+                self.s.update_order(oid, query_fail_count=fail_count, query_fail_since=fail_since)
+                return WAIT, "주문 감시 조회 실패: %s" % e
+            avg = amt / qty if qty else 0.0
+            self.s.mark_done(oid, qty, avg, now_ts)
+            if 0 < qty < o["qty"]:
+                self.log("warning", "[PARTIAL] #%s %s %s/%s주 체결 @%.2f" % (oid, o["code"], qty, o["qty"], avg))
+            return DONE, qty, avg
+
+    def settle(self, oid, own_qty, increment_checks=True):
+        """-> (DONE, qty, avg_px) / (WAIT, 사유) / (HALT, 사유)"""
+        with self._lock:
+            o = self.s.order(oid)
+            if not o:
+                return DONE, 0, 0.0
+            st = o["state"]
+            if st in ("BLOCKED", "REJECTED"):
+                return DONE, 0, 0.0
+            if st == "HALT" and (o["note"] or "").startswith(RECOVERY_CONFLICT):
+                return HALT, o["note"][len(RECOVERY_CONFLICT):]
+            if st == "DONE":
+                return DONE, int(o["filled_qty"] or 0), float(o["avg_px"] or 0)
+            now_dt = self.now()
+            now_ts = now_dt.isoformat(timespec="seconds")
+            checks = int(o["checks"] or 0) + (1 if increment_checks else 0)
+            risk = self.cfg["risk"]
+            unknown = st in ("SENDING", "UNKNOWN", "NOT_FOUND") or (st == "HALT" and not o["ord_no"])
+            deadline = self.unknown_deadline(o) if unknown else self.cancel_deadline(o)
+            upd = {"last_watch_at": now_ts}
+            if increment_checks:
+                upd["checks"] = checks
+            if not o.get("watch_deadline_at") and deadline is not None:
+                upd["watch_deadline_at"] = deadline.isoformat(timespec="seconds")
+            self.s.update_order(oid, **upd)
+            timed_out = deadline is not None and now_dt >= deadline
+            limit = risk["unknown_order_grace_bars"]
+            if not unknown:
+                limit += risk["cancel_wait_bars"]
+
+            def unresolved(reason, force_halt=False, query_err=False):
+                if not query_err:
+                    self.s.update_order(oid, query_fail_count=0, query_fail_since=None)
+                if force_halt or timed_out or checks >= limit:
+                    cur = self.s.order(oid)
+                    full_reason = reason if not timed_out else "%s (경과 시간 초과)" % reason
+                    if unknown and not cur["ord_no"]:
+                        self.s.claim_halt(oid, full_reason, now_ts, set_order_state=True)
+                    return HALT, full_reason
+                return WAIT, reason
+
+            ymd = (o["bar_day"] or o["created_at"][:10]).replace("-", "")
+            cancel_unknown = False
+            try:
+                if unknown:
+                    opens = self.c.open_orders()
+                    hist = self.c.order_history(ymd)
+                    mine = self.s.known_ord_nos()
+                    cand, conflicts = self._unknown_candidates(o, ymd, opens, hist, mine)
+                    foreign_opens = {_no(row["ord_no"]) for row in opens
+                                     if row["code"] == o["code"] and _no(row["ord_no"]) not in mine}
+                    # Any other order of this account on the managed symbol today (not ours, not a cancel of ours)
+                    # breaks the operating rule that managed symbols are not shared, so ownership cannot be inferred.
+                    foreign_hist = {_no(row["ord_no"]) for row in hist
+                                    if row["code"] == o["code"] and _no(row["ord_no"]) not in mine
+                                    and _no(row.get("orig")) not in mine}
+                    # Unconfirmed open rows may represent an order missing from history.
+                    # Wait for history if a single plausible open row is still propagating.
+                    overlap = len(cand.keys() | foreign_opens | foreign_hist) > 1
+                    if conflicts or overlap:
+                        reason = "응답 불명 주문의 식별 정보 불일치·누락 또는 외부 주문 중복"
+                        self.s.claim_halt(oid, RECOVERY_CONFLICT + reason, now_ts, set_order_state=True)
+                        self.s.update_order(oid, query_fail_count=0, query_fail_since=None)
+                        return HALT, reason
+                    if cand and self.cfg["risk"].get("unknown_order_link", "halt") == "halt":
+                        reason = ("응답 불명 주문 후보 1건(주문번호 %s): 자동 연결 꺼짐(risk.unknown_order_link=halt), "
+                                  "수동 확인" % next(iter(cand.values())))
+                        self.s.claim_halt(oid, RECOVERY_CONFLICT + reason, now_ts, set_order_state=True)
+                        self.s.update_order(oid, query_fail_count=0, query_fail_since=None)
+                        return HALT, reason
+                    if len(cand) != 1:
+                        fills = self.c.fills()
+                        holding, _ = self.c.holdings().get(o["code"], (0, None))
+                        unmatched = sum(f["code"] == o["code"] and _no(f["ord_no"]) not in mine for f in fills)
+                        return unresolved("응답 불명 주문 후보 %d건, 미연결 체결 %d건, 보유 %d/DB %d주"
+                                          % (len(cand), unmatched, holding, own_qty),
+                                          force_halt=holding != own_qty or unmatched > 0 or not o["submitted_at"])
+                    ord_no = next(iter(cand.values()))
+                    dl_iso = self._total_budget_deadline_iso(o, now_dt)
+                    self.s.update_order(oid, state="ACCEPTED", ord_no=ord_no, watch_deadline_at=dl_iso,
+                                        note="응답 불명 -> 조회로 주문번호 확인",
+                                        query_fail_count=0, query_fail_since=None)
+                    self.log("warning", "[ORDER-FOUND] #%s 주문번호 %s" % (oid, ord_no))
+                    o = self.s.order(oid)
+                    deadline = self.cancel_deadline(o)
+                    timed_out = deadline is not None and now_dt >= deadline
+
+                if o["state"] == "ACCEPTED":
+                    dl_iso = self._total_budget_deadline_iso(o, now_dt)
+                    if self.s.claim_cancel(oid, now_ts, dl_iso):
+                        self.log("info", "[CANCEL-SEND] #%s %s 주문번호 %s 시각=%s 제출=%s" % (
+                            oid, o["code"], o["ord_no"], now_ts, o["submitted_at"]))
+                        try:
+                            self.c.cancel(o["code"], o["ord_no"])
+                        except OrderUnknown as e:
+                            cancel_unknown = True
+                            self.s.update_order(oid, note=_join(o["note"], str(e)))
+                        except OrderRejected as e:
+                            self.s.update_order(oid, note=_join(o["note"], str(e)))
+                    o = self.s.order(oid)
+                    deadline = self.cancel_deadline(o)
+                    timed_out = deadline is not None and now_dt >= deadline
+
+                no = _no(o["ord_no"])
+                opens = self.c.open_orders()
+                if any(_no(r["ord_no"]) == no for r in opens):
+                    msg = ("취소 응답 불명 후 미체결 잔존 (주문번호 %s)" % o["ord_no"]
+                           if cancel_unknown else "취소 확인 대기 (주문번호 %s)" % o["ord_no"])
+                    return unresolved(msg, force_halt=cancel_unknown)
+                fills = [f for f in self.c.fills() if _no(f["ord_no"]) == no]
+                if any(f["code"] != o["code"] or not f["qty"] or not isfinite(f["price"]) or f["price"] <= 0
+                       for f in fills):
+                    return unresolved("유효하지 않은 체결 내역", force_halt=True)
+                qty = sum(f["qty"] for f in fills)
+                amt = sum(f["qty"] * f["price"] for f in fills)
+                hist = [h for h in self.c.order_history(ymd) if _no(h["ord_no"]) == no]
+                if not hist:
+                    return unresolved("주문이력(kt00007)에 일치하는 주문 없음", force_halt=cancel_unknown)
+                if any(h["code"] != o["code"] or h["side"] != o["side"] or h["qty"] != o["qty"]
+                       or h["remain"] != 0 or h["filled"] != qty for h in hist):
+                    return unresolved("주문이력 잔량·체결수량 대조 대기 (ka10076 %s주)" % qty,
+                                      force_halt=cancel_unknown)
+                if qty > o["qty"]:
+                    return unresolved("주문 수량을 초과한 체결 내역", force_halt=True)
+                holding, _ = self.c.holdings().get(o["code"], (0, None))
+                expected = own_qty + (qty if o["side"] == "B" else -qty)
+                if holding != expected:
+                    return unresolved("체결 반영 후 예상 보유 %d주 / 키움 보유 %d주" % (expected, holding),
+                                      force_halt=cancel_unknown)
+            except KiwoomError as e:
+                cur = self.s.order(oid)
+                fail_count = int(cur.get("query_fail_count") or 0) + 1
+                fail_since = cur.get("query_fail_since") or now_ts
+                self.s.update_order(oid, query_fail_count=fail_count, query_fail_since=fail_since)
+                return unresolved("주문 대조 조회 실패: %s" % e, force_halt=cancel_unknown, query_err=True)
+            avg = amt / qty if qty else 0.0
+            self.s.mark_done(oid, qty, avg, now_ts)
+            if 0 < qty < o["qty"]:
+                self.log("warning", "[PARTIAL] #%s %s %s/%s주 체결 @%.2f" % (oid, o["code"], qty, o["qty"], avg))
+            return DONE, qty, avg
 
     # ---------- 시작 시 대조 ----------
     def startup_check(self, code, own_qty, linked_oid):
         """-> 사유('' 이면 정상). 미체결이 이 프로그램 것인지, 보유수량이 DB와 같은지."""
-        db_open = [o for o in self.s.open_orders(code) if o["id"] != linked_oid]
-        if db_open:
-            return "DB에 엔진과 연결되지 않은 미정리 주문 #%s (수동 확인 필요)" % db_open[0]["id"]
-        opens = [o for o in self.c.open_orders() if o["code"] == code]
-        mine = self.s.known_ord_nos()
-        foreign = [o for o in opens if _no(o["ord_no"]) not in mine]
-        linked = self.s.order(linked_oid) if linked_oid is not None else None
-        recovering = linked and linked["submitted_at"] and not linked["ord_no"]
-        if foreign and not recovering:
-            return "CONFLICT:이 프로그램 것이 아닌 미체결 %d건" % len(foreign)
-        if linked_oid is None:
-            rq, _ = self.c.holdings().get(code, (0, 0))
-            if rq != own_qty:
-                return "CONFLICT:계좌 보유 %s주 != DB %s주" % (rq, own_qty)
-        return ""
+        with self._lock:
+            db_open = [o for o in self.s.open_orders(code) if o["id"] != linked_oid]
+            if db_open:
+                return "DB에 엔진과 연결되지 않은 미정리 주문 #%s (수동 확인 필요)" % db_open[0]["id"]
+            opens = [o for o in self.c.open_orders() if o["code"] == code]
+            mine = self.s.known_ord_nos()
+            foreign = [o for o in opens if _no(o["ord_no"]) not in mine]
+            linked = self.s.order(linked_oid) if linked_oid is not None else None
+            recovering = linked and linked["submitted_at"] and not linked["ord_no"]
+            if foreign and not recovering:
+                return "CONFLICT:이 프로그램 것이 아닌 미체결 %d건" % len(foreign)
+            if linked_oid is None:
+                rq, _ = self.c.holdings().get(code, (0, 0))
+                if rq != own_qty:
+                    return "CONFLICT:계좌 보유 %s주 != DB %s주" % (rq, own_qty)
+            return ""
 
 
 def kst_now_factory(tz):

@@ -1,6 +1,7 @@
-"""상태 DB(sqlite). 엔진 상태, 주문 기록장, 이벤트, 설정 변경 기록, 텔레그램 대기 입력."""
+"""상태 DB(sqlite). 엔진 상태, 주문 기록장, 이벤트, 설정 변경 기록, 텔레그램 대기 입력, 알림 아웃박스."""
 import json
 import sqlite3
+import threading
 from contextlib import closing
 
 SCHEMA = """
@@ -8,7 +9,8 @@ create table if not exists engine_state (code text primary key, state text not n
 create table if not exists orders (
   id integer primary key, code text, side text, qty integer, price real, state text, ord_no text,
   created_at text, submitted_at text, bar_day text, bar_m integer, filled_qty integer default 0, avg_px real, note text,
-  checks integer default 0, mode text, cancel_at text);
+  checks integer default 0, mode text, cancel_at text, last_watch_at text, watch_deadline_at text,
+  settled_at text, applied_at text, query_fail_since text, query_fail_count integer default 0);
 create table if not exists events (id integer primary key, at text, code text, kind text, msg text);
 create table if not exists settings_log (id integer primary key, at text, code text, field text, old text,
   new text, source text, ref text, state text);
@@ -19,116 +21,259 @@ create table if not exists tg_confirm (nonce text primary key, chat text, user t
   old text, new text, expires real, state text);
 create table if not exists pending_settings (code text, field text, value text, at text, ref text,
   primary key (code, field));
+create table if not exists alerts (
+  id integer primary key, created_at text not null, code text, level text not null, dedup_key text,
+  msg text not null, status text not null default 'PENDING', attempts integer not null default 0,
+  last_attempt_at text, next_retry_at text, delivered_at text, message_id text, last_error text,
+  fallback_sent_at text, fallback_status text);
 """
 OPEN_STATES = ("SENDING", "ACCEPTED", "UNKNOWN", "CANCELING", "HALT")
+ORDER_MIGRATIONS = (
+    ("submitted_at", "text"),
+    ("cancel_at", "text"),
+    ("last_watch_at", "text"),
+    ("watch_deadline_at", "text"),
+    ("settled_at", "text"),
+    ("applied_at", "text"),
+    ("query_fail_since", "text"),
+    ("query_fail_count", "integer default 0"),
+)
 
 
 class Store:
     def __init__(self, path, synchronous="FULL"):
         if synchronous not in ("FULL", "NORMAL"):
             raise ValueError("synchronous 는 FULL/NORMAL")
-        self.con = sqlite3.connect(path, isolation_level=None, timeout=10.0)
+        self._lock = threading.RLock()
+        self._tx_depth = 0
+        self.con = sqlite3.connect(path, isolation_level=None, timeout=10.0, check_same_thread=False)
         self.con.execute("pragma journal_mode=wal")
         self.con.execute("pragma synchronous=" + synchronous)
         self.con.executescript(SCHEMA)
         columns = {row[1] for row in self.con.execute("pragma table_info(orders)")}
-        if "submitted_at" not in columns:
-            self.con.execute("alter table orders add column submitted_at text")
-        if "cancel_at" not in columns:
-            self.con.execute("alter table orders add column cancel_at text")
+        for col, col_type in ORDER_MIGRATIONS:
+            if col not in columns:
+                self.con.execute("alter table orders add column %s %s" % (col, col_type))
 
     def close(self):
-        self.con.close()
+        with self._lock:
+            self.con.close()
 
     # kv
     def get(self, key, default=None):
-        r = self.con.execute("select value from kv where key=?", (key,)).fetchone()
-        return json.loads(r[0]) if r else default
+        with self._lock:
+            r = self.con.execute("select value from kv where key=?", (key,)).fetchone()
+            return json.loads(r[0]) if r else default
 
     def put(self, key, value):
-        self.con.execute("insert into kv(key,value) values(?,?) on conflict(key) do update set value=excluded.value",
-                         (key, json.dumps(value, ensure_ascii=False)))
+        with self._lock:
+            self.con.execute("insert into kv(key,value) values(?,?) on conflict(key) do update set value=excluded.value",
+                             (key, json.dumps(value, ensure_ascii=False)))
 
     # engine
     def load_state(self, code):
-        r = self.con.execute("select state from engine_state where code=?", (code,)).fetchone()
-        return r[0] if r else None
+        with self._lock:
+            r = self.con.execute("select state from engine_state where code=?", (code,)).fetchone()
+            return r[0] if r else None
 
     def save_state(self, code, text, at):
-        self.con.execute("insert into engine_state(code,state,updated_at) values(?,?,?) on conflict(code) do update"
-                         " set state=excluded.state, updated_at=excluded.updated_at", (code, text, at))
+        with self._lock:
+            self.con.execute("insert into engine_state(code,state,updated_at) values(?,?,?) on conflict(code) do update"
+                             " set state=excluded.state, updated_at=excluded.updated_at", (code, text, at))
 
     # orders
     def new_order(self, code, side, qty, price, state, at, day, m, mode, note=""):
-        return self.con.execute(
-            "insert into orders(code,side,qty,price,state,created_at,bar_day,bar_m,mode,note) values(?,?,?,?,?,?,?,?,?,?)",
-            (code, side, qty, price, state, at, day, m, mode, note)).lastrowid
+        with self._lock:
+            return self.con.execute(
+                "insert into orders(code,side,qty,price,state,created_at,bar_day,bar_m,mode,note) values(?,?,?,?,?,?,?,?,?,?)",
+                (code, side, qty, price, state, at, day, m, mode, note)).lastrowid
 
     def mark_submitting(self, oid, at):
-        cursor = self.con.execute(
-            "update orders set submitted_at=? where id=? and state='SENDING' and submitted_at is null",
-            (at, oid))
-        return cursor.rowcount == 1
+        with self._lock:
+            cursor = self.con.execute(
+                "update orders set submitted_at=? where id=? and state='SENDING' and submitted_at is null",
+                (at, oid))
+            return cursor.rowcount == 1
+
+    def claim_cancel(self, oid, at, deadline_at=None):
+        """Atomically transition ACCEPTED -> CANCELING with cancel_at persisted before cancel POST."""
+        with self.tx():
+            cursor = self.con.execute(
+                "update orders set state='CANCELING', cancel_at=?, "
+                "watch_deadline_at=coalesce(?, watch_deadline_at), last_watch_at=? "
+                "where id=? and state='ACCEPTED' and cancel_at is null",
+                (at, deadline_at, at, oid))
+            return cursor.rowcount == 1
+
+    def mark_done(self, oid, filled_qty, avg_px, settled_at):
+        """Atomically finalize an open order as DONE."""
+        with self.tx():
+            cursor = self.con.execute(
+                "update orders set state='DONE', filled_qty=?, avg_px=?, settled_at=?, "
+                "last_watch_at=?, query_fail_since=null, query_fail_count=0 "
+                "where id=? and state in ('SENDING','ACCEPTED','UNKNOWN','CANCELING','HALT')",
+                (filled_qty, avg_px, settled_at, settled_at, oid))
+            return cursor.rowcount == 1
+
+    def mark_applied(self, oid, at):
+        """Atomically record that a DONE order's result was applied to the engine ledger."""
+        with self.tx():
+            cursor = self.con.execute(
+                "update orders set applied_at=? where id=? and state='DONE' and applied_at is null",
+                (at, oid))
+            return cursor.rowcount == 1
+
+    def claim_halt(self, oid, note, at, set_order_state=True):
+        """Atomically update order note/state on HALT without re-opening finalized orders."""
+        with self.tx():
+            if set_order_state:
+                cursor = self.con.execute(
+                    "update orders set state='HALT', note=?, last_watch_at=? "
+                    "where id=? and state in ('SENDING','ACCEPTED','UNKNOWN','CANCELING','HALT')",
+                    (note, at, oid))
+            else:
+                cursor = self.con.execute(
+                    "update orders set note=?, last_watch_at=? "
+                    "where id=? and state in ('SENDING','ACCEPTED','UNKNOWN','CANCELING','HALT')",
+                    (note, at, oid))
+            return cursor.rowcount == 1
 
     def update_order(self, oid, **kw):
         keys = sorted(kw)
-        self.con.execute("update orders set %s where id=?" % ",".join("%s=?" % k for k in keys),
-                         [kw[k] for k in keys] + [oid])
+        with self._lock:
+            self.con.execute("update orders set %s where id=?" % ",".join("%s=?" % k for k in keys),
+                             [kw[k] for k in keys] + [oid])
 
     def order(self, oid):
-        self.con.row_factory = sqlite3.Row
-        try:
-            r = self.con.execute("select * from orders where id=?", (oid,)).fetchone()
-        finally:
-            self.con.row_factory = None
-        return dict(r) if r else None
+        with self._lock:
+            self.con.row_factory = sqlite3.Row
+            try:
+                r = self.con.execute("select * from orders where id=?", (oid,)).fetchone()
+            finally:
+                self.con.row_factory = None
+            return dict(r) if r else None
 
     def open_orders(self, code=None):
-        q = "select id from orders where state in (%s)" % ",".join("?" * len(OPEN_STATES))
-        args = list(OPEN_STATES)
-        if code:
-            q += " and code=?"
-            args.append(code)
-        return [self.order(r[0]) for r in self.con.execute(q + " order by id", args).fetchall()]
+        with self._lock:
+            q = "select id from orders where state in (%s)" % ",".join("?" * len(OPEN_STATES))
+            args = list(OPEN_STATES)
+            if code:
+                q += " and code=?"
+                args.append(code)
+            return [self.order(r[0]) for r in self.con.execute(q + " order by id", args).fetchall()]
+
+    def unapplied_orders(self, code=None):
+        with self._lock:
+            q = "select id from orders where state='DONE' and settled_at is not null and applied_at is null"
+            args = []
+            if code:
+                q += " and code=?"
+                args.append(code)
+            return [self.order(r[0]) for r in self.con.execute(q + " order by id", args).fetchall()]
 
     def known_ord_nos(self):
-        return {str(r[0]).lstrip("0") for r in self.con.execute("select ord_no from orders where ord_no is not null")}
+        with self._lock:
+            return {str(r[0]).lstrip("0") for r in self.con.execute("select ord_no from orders where ord_no is not null")}
+
+    # alerts outbox
+    def add_alert(self, at, code, level, msg, dedup_key=None):
+        with self._lock:
+            return self.con.execute(
+                "insert into alerts(created_at,code,level,dedup_key,msg,status) values(?,?,?,?,?,'PENDING')",
+                (at, code, level, dedup_key, msg)).lastrowid
+
+    def get_alert(self, aid):
+        with self._lock:
+            self.con.row_factory = sqlite3.Row
+            try:
+                r = self.con.execute("select * from alerts where id=?", (aid,)).fetchone()
+            finally:
+                self.con.row_factory = None
+            return dict(r) if r else None
+
+    def update_alert(self, aid, **kw):
+        keys = sorted(kw)
+        with self._lock:
+            self.con.execute("update alerts set %s where id=?" % ",".join("%s=?" % k for k in keys),
+                             [kw[k] for k in keys] + [aid])
+
+    def pending_alerts(self, now_iso, limit=20):
+        with self._lock:
+            rows = self.con.execute(
+                "select id from alerts where status in ('PENDING','FAILED') "
+                "and (next_retry_at is null or next_retry_at <= ?) order by id limit ?",
+                (now_iso, limit)).fetchall()
+            return [self.get_alert(r[0]) for r in rows]
+
+    def recent_alerts(self, limit=50):
+        with self._lock:
+            rows = self.con.execute("select id from alerts order by id desc limit ?", (limit,)).fetchall()
+            return [self.get_alert(r[0]) for r in rows]
 
     # events / settings
     def event(self, at, code, kind, msg):
-        self.con.execute("insert into events(at,code,kind,msg) values(?,?,?,?)", (at, code, kind, msg))
+        with self._lock:
+            self.con.execute("insert into events(at,code,kind,msg) values(?,?,?,?)", (at, code, kind, msg))
 
     def log_setting(self, at, code, field, old, new, source, ref, state):
-        return self.con.execute(
-            "insert into settings_log(at,code,field,old,new,source,ref,state) values(?,?,?,?,?,?,?,?)",
-            (at, code, field, str(old), str(new), source, ref, state)).lastrowid
+        with self._lock:
+            return self.con.execute(
+                "insert into settings_log(at,code,field,old,new,source,ref,state) values(?,?,?,?,?,?,?,?)",
+                (at, code, field, str(old), str(new), source, ref, state)).lastrowid
 
     def queue_setting(self, code, field, value, at, ref):
-        self.con.execute("insert into pending_settings(code,field,value,at,ref) values(?,?,?,?,?) on conflict(code,field)"
-                         " do update set value=excluded.value, at=excluded.at, ref=excluded.ref",
-                         (code, field, json.dumps(value), at, ref))
+        with self._lock:
+            self.con.execute("insert into pending_settings(code,field,value,at,ref) values(?,?,?,?,?) on conflict(code,field)"
+                             " do update set value=excluded.value, at=excluded.at, ref=excluded.ref",
+                             (code, field, json.dumps(value), at, ref))
 
     def take_settings(self, code):
-        rows = self.con.execute("select field, value, ref from pending_settings where code=?", (code,)).fetchall()
-        return {f: (json.loads(v), ref) for f, v, ref in rows}
+        with self._lock:
+            rows = self.con.execute("select field, value, ref from pending_settings where code=?", (code,)).fetchall()
+            return {f: (json.loads(v), ref) for f, v, ref in rows}
 
     def clear_settings(self, code):
-        self.con.execute("delete from pending_settings where code=?", (code,))
+        with self._lock:
+            self.con.execute("delete from pending_settings where code=?", (code,))
 
     def tx(self):
-        return _Tx(self.con)
+        return _Tx(self)
 
 
 class _Tx:
-    def __init__(self, con):
-        self.con = con
+    def __init__(self, store):
+        self.store = store
+        self.con = store.con
+        self.lock = store._lock
+        self._sp = None
 
     def __enter__(self):
-        self.con.execute("begin immediate")
+        self.lock.acquire()
+        try:
+            if self.store._tx_depth == 0:
+                self.con.execute("begin immediate")
+            else:
+                self._sp = "sp_%d" % self.store._tx_depth
+                self.con.execute("savepoint " + self._sp)
+            self.store._tx_depth += 1
+        except BaseException:
+            self.lock.release()
+            raise
         return self.con
 
     def __exit__(self, et, ev, tb):
-        self.con.execute("commit" if et is None else "rollback")
+        try:
+            self.store._tx_depth -= 1
+            if self.store._tx_depth == 0:
+                self.con.execute("commit" if et is None else "rollback")
+            elif self._sp is not None:
+                if et is None:
+                    self.con.execute("release savepoint " + self._sp)
+                else:
+                    self.con.execute("rollback to savepoint " + self._sp)
+                    self.con.execute("release savepoint " + self._sp)
+        finally:
+            self.lock.release()
         return False
 
 

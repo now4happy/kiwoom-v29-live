@@ -28,7 +28,11 @@ DEFAULTS = {
                "max_quote_age_s": 75, "special_sessions": {}},
     "risk": {"daily_loss_limit_krw": None, "daily_loss_limit_pct": 5.0, "max_consecutive_errors": 5,
              "min_cash_reserve_krw": 0, "unknown_order_grace_bars": 3, "cancel_wait_bars": 3,
-             "unknown_order_link": "halt"},
+             "unknown_order_link": "halt",
+             "watch_interval_s": 15, "order_cancel_after_s": 180, "quote_error_cancel_after_s": 60,
+             "unknown_order_timeout_s": 180, "cancel_wait_timeout_s": 180, "query_failure_alert_s": 60,
+             "alert_retry_interval_s": 30, "alert_failure_escalate_count": 3,
+             "alert_fallback_webhook": "", "alert_fallback_log_path": ""},
     "exclude_symbols": [],
     "telegram": {"token_file": "", "token": "", "chat_id": "", "allowed_user_ids": [],
                  "input_timeout_s": 300, "confirm_timeout_s": 120, "poll": True},
@@ -124,6 +128,37 @@ def validate(c):
         raise ConfigError("risk.unknown_order_link 는 sole_candidate/halt")
     if r["daily_loss_limit_krw"] is None and r["daily_loss_limit_pct"] is None:
         raise ConfigError("risk.daily_loss_limit_krw 또는 daily_loss_limit_pct 중 하나는 있어야 합니다")
+    for k in ("watch_interval_s", "order_cancel_after_s", "quote_error_cancel_after_s",
+              "unknown_order_timeout_s", "cancel_wait_timeout_s", "query_failure_alert_s"):
+        try:
+            v = float(r.get(k))
+        except (TypeError, ValueError):
+            raise ConfigError("risk.%s 는 양수여야 합니다" % k) from None
+        if not (v > 0):
+            raise ConfigError("risk.%s 는 0보다 커야 합니다" % k)
+        r[k] = v
+    try:
+        retry_s = float(r.get("alert_retry_interval_s", 30))
+    except (TypeError, ValueError):
+        raise ConfigError("risk.alert_retry_interval_s 는 0 이상 숫자여야 합니다") from None
+    if retry_s < 0:
+        raise ConfigError("risk.alert_retry_interval_s 는 0 이상이어야 합니다")
+    r["alert_retry_interval_s"] = retry_s
+    try:
+        esc = int(r.get("alert_failure_escalate_count", 3))
+    except (TypeError, ValueError):
+        raise ConfigError("risk.alert_failure_escalate_count 는 1 이상 정수여야 합니다") from None
+    if esc < 1:
+        raise ConfigError("risk.alert_failure_escalate_count 는 1 이상이어야 합니다")
+    r["alert_failure_escalate_count"] = esc
+    wh = str(r.get("alert_fallback_webhook") or "").strip()
+    if wh and not (wh.startswith("http://") or wh.startswith("https://")):
+        raise ConfigError("risk.alert_fallback_webhook 은 http:// 또는 https:// URL 이어야 합니다")
+    r["alert_fallback_webhook"] = wh
+    flp = str(r.get("alert_fallback_log_path") or "").strip()
+    if flp and os.path.abspath(flp) in set(paths[:2]):
+        raise ConfigError("risk.alert_fallback_log_path 는 db_path·lock_path 와 달라야 합니다")
+    r["alert_fallback_log_path"] = flp
     t = c["telegram"]
     t["allowed_user_ids"] = [int(x) for x in t.get("allowed_user_ids") or []]
     return c
