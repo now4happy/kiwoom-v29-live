@@ -1,0 +1,22 @@
+# item 71 실측 전용 (lab.py 가 설치·삭제). 실제 감시견 코드(v29live.watchdog)를 임시 설정으로 돌린다.
+# 운영 유닛(kiwoom-v29-live-watchdog.service)과 같은 구조: Type=notify, WatchdogSec, OnFailure, Restart=always.
+# 시험 시간을 줄이려고 WatchdogSec·RestartSec·점검 주기만 짧게 했다 (운영: WatchdogSec=60, RestartSec=10, poll 10초).
+# 사용자 유닛이라 User=·StateDirectory=·ProtectSystem= 은 뺐다 (README 의 '운영 유닛과 다른 점' 참고).
+[Unit]
+Description=v29 item71 TEST watchdog (real v29live.watchdog, temp config)
+OnFailure=v29-item71-test-alert@%n.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+WorkingDirectory=@REPO@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@PY@ -X utf8 -m v29live.watchdog --config @CFG@
+WatchdogSec=6
+TimeoutStartSec=30
+TimeoutAbortSec=3
+TimeoutStopSec=10
+Restart=always
+RestartSec=2
+RestartPreventExitStatus=2

@@ -1,0 +1,15 @@
+# item 71 실측 전용 (lab.py 가 설치·삭제). 가짜 매매 프로세스: 락과 heartbeat 만 쓴다.
+# 키움 클라이언트·Runner·주문·매매 루프가 없다. 실전 유닛(kiwoom-v29-live.service)의 재시작 정책을 따른다.
+[Unit]
+Description=v29 item71 TEST trader stub (no orders, no Kiwoom)
+OnFailure=v29-item71-test-alert@%n.service
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@PY@ -X utf8 @LABPY@ trader-stub --config @CFG@
+Restart=on-failure
+RestartSec=3
+RestartPreventExitStatus=2 3
+TimeoutStopSec=10

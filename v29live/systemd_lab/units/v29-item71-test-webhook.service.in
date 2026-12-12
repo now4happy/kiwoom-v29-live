@@ -1,0 +1,10 @@
+# item 71 실측 전용 (lab.py 가 설치·삭제). 127.0.0.1 가짜 웹훅 수신기 + dead-man ping 수신·경보 판정.
+# 외부 dead-man 서비스(healthchecks 류)를 흉내 낸다: ping 이 5초 넘게 끊기면 DEADMAN_ALARM 을 기록한다.
+[Unit]
+Description=v29 item71 TEST fake webhook receiver (loopback only)
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+ExecStart=@PY@ -X utf8 @LABPY@ receiver --port @PORT@ --out @RECEIVED@ --deadman-timeout-s 5
+Restart=no

@@ -43,6 +43,8 @@ class Runner:
         self.now = now or (lambda: datetime.now(KST))
         self.sleep = sleep
         self._lock = threading.RLock()
+        # item 71: DB 에 아직 기록하지 못한 HALT {code: reason}. DB 쓰기 잠금 중에도 신규 주문을 즉시 막는다.
+        self._unpersisted_halts = {}
         self._symbol_locks_guard = threading.Lock()
         self._symbol_locks = {}
         self.store = Store(cfg["db_path"], cfg.get("db_synchronous", "FULL"))
@@ -119,18 +121,44 @@ class Runner:
 
     # ---------- 상태 ----------
     def halts(self):
-        return self.store.get("halts", {})
+        h = dict(self.store.get("halts", {}))
+        with self._lock:
+            for code, reason in self._unpersisted_halts.items():
+                h.setdefault(code, reason)
+        return h
 
     def halt(self, code, reason):
+        """종목 중지. 메모리에 먼저 올려 신규 주문을 즉시 막고, 알린 뒤 DB 에 기록한다.
+
+        DB 쓰기가 잠금(busy timeout 초과) 등으로 실패해도 HALT 는 사라지지 않는다: 메모리에 남아 차단을 유지하고
+        다음 halt()/tick()/watch_orders() 에서 다시 기록한다. 알림은 AlertDispatcher 가 메모리에 보관한다(item 70).
+        """
         notify_msg = None
         with self._lock:
-            h = self.halts()
-            if code not in h:
-                h[code] = reason
-                self.store.put("halts", h)
+            if code not in self.halts():
+                self._unpersisted_halts[code] = reason
                 notify_msg = "%s 주문 중지: %s" % (code, reason)
         if notify_msg is not None:
             self.log("error", notify_msg, code, notify=True, critical=True, dedup_key="halt:%s" % code)
+        self.persist_halts()
+
+    def persist_halts(self):
+        """메모리에만 있는 HALT 를 DB 에 기록한다. -> 남은 미기록 건수 (실패해도 예외를 내지 않는다)."""
+        with self._lock:
+            if not self._unpersisted_halts:
+                return 0
+            try:
+                with self.store.tx():
+                    h = self.store.get("halts", {})
+                    for code, reason in self._unpersisted_halts.items():
+                        h.setdefault(code, reason)
+                    self.store.put("halts", h)
+            except sqlite3.Error as e:
+                log_.error("HALT DB 기록 실패(메모리 차단 유지, 다시 시도): %s: %s | %s",
+                           type(e).__name__, e, sorted(self._unpersisted_halts))
+                return len(self._unpersisted_halts)
+            self._unpersisted_halts.clear()
+            return 0
 
     def link(self, code):
         return self.store.get("link:" + code)
@@ -505,6 +533,7 @@ class Runner:
 
     def watch_orders(self, force=False):
         """시세 폴링과 독립적으로 미정리 주문·미반영 체결을 1회 감시한다."""
+        self.persist_halts()
         return self.watcher.poll_once(force=force)
 
     def _poll_one_symbol_quote(self, code, day, now):
@@ -542,6 +571,7 @@ class Runner:
 
     def tick_quotes(self, now=None, nonblocking_multi=False):
         """시세 폴링 및 봉 판정 1회 실행. 반환: 처리한 봉 수."""
+        self.persist_halts()
         now = now or self.now()
         self._quote_loop_epoch = now.timestamp()
         self._quote_loop_at = now.isoformat(timespec="seconds")

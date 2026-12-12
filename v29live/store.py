@@ -10,7 +10,8 @@ create table if not exists orders (
   id integer primary key, code text, side text, qty integer, price real, state text, ord_no text,
   created_at text, submitted_at text, bar_day text, bar_m integer, filled_qty integer default 0, avg_px real, note text,
   checks integer default 0, mode text, cancel_at text, last_watch_at text, watch_deadline_at text,
-  settled_at text, applied_at text, query_fail_since text, query_fail_count integer default 0);
+  settled_at text, applied_at text, query_fail_since text, query_fail_count integer default 0,
+  cancel_pending integer default 0);
 create table if not exists events (id integer primary key, at text, code text, kind text, msg text);
 create table if not exists settings_log (id integer primary key, at text, code text, field text, old text,
   new text, source text, ref text, state text);
@@ -38,6 +39,9 @@ ORDER_MIGRATIONS = (
     ("applied_at", "text"),
     ("query_fail_since", "text"),
     ("query_fail_count", "integer default 0"),
+    # item 71: 1 = 취소 의도를 기록했고 취소 결과(정상·거부)는 아직 기록되지 않음.
+    # 전송 전 종료·응답 불명·결과 기록 실패를 모두 '취소 상태 불명'으로 남겨 재시작 뒤에도 즉시 HALT 한다.
+    ("cancel_pending", "integer default 0"),
 )
 ALERT_MIGRATIONS = (
     ("critical", "integer not null default 0"),
@@ -118,10 +122,21 @@ class Store:
         """Atomically transition ACCEPTED -> CANCELING with cancel_at persisted before cancel POST."""
         with self.tx():
             cursor = self.con.execute(
-                "update orders set state='CANCELING', cancel_at=?, "
+                "update orders set state='CANCELING', cancel_at=?, cancel_pending=1, "
                 "watch_deadline_at=coalesce(?, watch_deadline_at), last_watch_at=? "
                 "where id=? and state='ACCEPTED' and cancel_at is null",
                 (at, deadline_at, at, oid))
+            return cursor.rowcount == 1
+
+    def record_cancel_response(self, oid, outcome, note=None):
+        """취소 응답을 기록한다. outcome: OK/REJECTED(결과 확정 -> cancel_pending=0) / UNKNOWN(불명 유지)."""
+        if outcome not in ("OK", "REJECTED", "UNKNOWN"):
+            raise ValueError(outcome)
+        pending = 1 if outcome == "UNKNOWN" else 0
+        with self.tx():
+            cursor = self.con.execute(
+                "update orders set cancel_pending=?, note=coalesce(?, note) where id=? and cancel_at is not null",
+                (pending, note, oid))
             return cursor.rowcount == 1
 
     def mark_done(self, oid, filled_qty, avg_px, settled_at):
@@ -129,7 +144,7 @@ class Store:
         with self.tx():
             cursor = self.con.execute(
                 "update orders set state='DONE', filled_qty=?, avg_px=?, settled_at=?, "
-                "last_watch_at=?, query_fail_since=null, query_fail_count=0 "
+                "last_watch_at=?, query_fail_since=null, query_fail_count=0, cancel_pending=0 "
                 "where id=? and state in ('SENDING','ACCEPTED','UNKNOWN','CANCELING','HALT')",
                 (filled_qty, avg_px, settled_at, settled_at, oid))
             return cursor.rowcount == 1

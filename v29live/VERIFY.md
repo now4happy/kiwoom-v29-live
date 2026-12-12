@@ -607,3 +607,71 @@ python3 -X utf8 -m unittest discover -s v29live/tests -t .
 - 감시견(`watchdog.py`)이 이번 DB 잠금·포화 상황을 `PROCESS_HANG`·`WATCHER_HANG` 으로 실제 감지하는지는 운영값 시험에 넣지 않았다. 단축값 시험(item 69)에만 있다.
 - systemd 아래 실제 프로세스·재시작 상태의 교착 시험: 설치·시작이 금지라 하지 않았다.
 - Windows: DB 잠금 시험은 POSIX 전용이라 건너뛴다(`skipIf os.name == "nt"`). Windows 에서는 실행하지 않았다.
+
+## 격리 systemd 실측 준비·취소 기록 실패 주입 (2026-12-13, item 71 — 1/3단계)
+
+1/3단계(구현)에서 한 것: 실측 **도구**와 실패 주입 **시험**. systemd 실측 실행은 2단계, 교차 검증은 3단계 워커가 한다.
+이 단계에서는 유닛을 설치하지 않았다. 실전·모의 주문 0건, 실제 키움·텔레그램·외부 네트워크 호출 0건.
+
+### 할 일 2 — 취소 기록 실패 주입 (`tests/test_item71_cancel_record.py`)
+
+**드러난 문제 (bd78b60 에서 재현)**
+- 잠금 중: 취소(kt10003) 응답 불명 → note 쓰기가 `OperationalError: database is locked`(busy timeout 10초 초과)로
+  실패 → 예외가 `settle()` 밖으로 나가 HALT·알림 없음. '응답 불명' 사실은 메모리·DB 어디에도 남지 않는다.
+- 다음 대조부터는 보통의 '취소 확인 대기'로 보여 `cancel_wait_timeout_s` 기한 만료 때에야 HALT.
+- 프로세스가 기록 전에 죽고 재시작해도 같다: 재시작 뒤 첫 감시에서 HALT 없음
+  (`AssertionError: '475050' not found in {} : HALT delayed to deadline after restart`).
+
+**고친 것**
+- `orders.cancel_pending` 열(이전 DB 는 시작 때 자동 추가, 기본 0). `claim_cancel()` 이 CANCELING 과 함께 1 로 쓰고,
+  취소 응답이 정상·거부로 **확정되어 기록된 때만** 0 으로 바꾼다(`record_cancel_response`). 응답 불명·전송 전 종료·
+  결과 기록 실패는 모두 1 로 남아 재시작 뒤에도 '취소 상태 불명' → 미체결 잔존 시 **첫 감시에서 즉시 HALT**.
+  `mark_done()` 은 0 으로 되돌린다.
+- `Broker.settle()`: 취소 응답을 먼저 메모리(`_cancel_resp`)에 두고 DB 에 기록한다. 기록이 실패해도 같은 호출에서
+  응답을 알고 판단하며, 다음 호출에서 다시 기록한다. 이 호출의 부수 기록(조회 실패 횟수 등)은 첫 실패 뒤 건너뛰어
+  busy timeout 이 쌓이지 않게 했다. 실패 로그는 DB 를 거치지 않는 파이썬 로거로만 남긴다.
+- `Runner.halt()`: HALT 를 메모리(`_unpersisted_halts`)에 먼저 올려 신규 주문을 즉시 막고, 알림을 넣은 뒤 DB 에
+  기록한다. 기록 실패 시 메모리 차단을 유지하고 `halt()`/`tick_quotes()`/`watch_orders()` 에서 다시 기록한다.
+- 감시견 `CANCEL_UNCONFIRMED` 경보: `state='CANCELING' and cancel_pending=1` 인 주문이 취소 의도 뒤
+  `max(30초, 키움 timeout×2)` 넘게 남으면 critical 경보(텔레그램, 안 되면 대체 웹훅). 매매 프로세스가 죽었거나
+  DB 쓰기가 막혀 자기 알림을 못 내도 감시견이 DB 를 읽기만 해서 밖으로 알린다. 열이 없는 이전 DB 에서는 건너뛴다.
+- 자동 재취소는 여전히 하지 않는다(정책 결정 2). 취소 불명이어도 실제로 취소·체결이 대조되면 HALT 없이 DONE.
+
+**시험 결과** (`python3 -X utf8 -m unittest discover -s v29live/tests -t .` → 174개, OK, skipped=1)
+
+| 시험 | 결과 |
+|---|---|
+| 실제 다른 프로세스 `BEGIN IMMEDIATE` 13초(운영 busy timeout 10초), 취소 응답 불명 | 같은 감시 주기에서 HALT(메모리 차단) **10.1초**(기록 실패 busy 1회), 감시 주기 13.1초. 기한(+120초) 시계 이동 없음. kt10003 1건. 잠금 해제 뒤 HALT DB 기록·"주문 중지" 알림 아웃박스 적재 |
+| 같은 잠금, 취소 응답 정상 | HALT 없음, 잠금 해제 뒤 DONE·부분체결 2주 반영 1회, `cancel_pending=0`, kt10003 1건 |
+| 취소 응답 불명·미체결 잔존 뒤 기록 전 종료 → 재시작 20초 뒤 | 첫 감시에서 HALT(사유 "취소 결과 미기록 …"), DB 기록, 알림. 이후 3분간 신규 주문 0·재취소 0, 주문은 CANCELING 유지 |
+| 응답 불명이지만 실제로 취소됨 → 종료·재시작 | HALT 없이 DONE(0주), 재취소 0 |
+| 부분체결 2주 뒤 취소 접수 → 종료·재시작 | DONE 2주, 엔진 반영 1회, 재취소 0 |
+| 위 종료 상태에서 프로세스도 감시견만 살아 있음 | 감시견 `CANCEL_UNCONFIRMED` 를 대체 웹훅으로 전달 |
+| 열 없는 이전 DB | 감시견 오류 없음, `Store` 이전 행 `cancel_pending=0` |
+| 템플릿 확인 | `config.example.json`·`config.DEFAULTS` 의 `allow_real_without_fallback_webhook` = false, `alert_fallback_webhook` = "" |
+
+**바뀐 기존 시험 1건**: `test_cancel_watcher.test_kill_after_cancel_intent_before_post_never_recancels_and_halts`
+는 '취소 의도 기록 뒤 전송 전 종료' 재시작 뒤 기한까지 WAIT 하고 기한에 HALT 하는 것을 기대했다. 이제는 첫 감시에서
+즉시 HALT(재취소 0 은 그대로). 정책 결정 2의 "HALT + 즉시 알림"과 맞춘 것이다.
+
+**남은 한계**
+- DB 잠금이 길면 매매 프로세스 쪽 알림은 아웃박스 기록을 기다린다(item 70 설계: 메모리 보관 후 잠금 해제 때 기록·전송).
+  잠금 중 사람에게 닿는 경로는 감시견 `CANCEL_UNCONFIRMED`(DB 읽기만 함)다.
+- 취소 응답이 정상이었는데 '정상' 기록 전에 프로세스가 죽고, 재시작 때 주문이 아직 미체결로 보이면(키움 반영 지연)
+  보수적으로 HALT 한다(오탐 가능, 사람 확인).
+- 감시 시작 때(`last_watch_at` 쓰기) DB 가 잠겨 있으면 그 주기는 예외로 끝난다(이전과 같음, 아무것도 보내지 않음).
+
+### 할 일 1 — 격리 systemd 실측 도구 (`v29live/systemd_lab/`)
+
+`lab.py` 와 시험 전용 사용자 유닛 템플릿 5개(`v29-item71-test-*`). 자세한 절차·격리 원칙·운영 유닛과 다른 점은
+`systemd_lab/README.md`.
+
+| 확인 | 결과 |
+|---|---|
+| `lab.py check` (설치 없음) | systemd 249, 사용자 매니저 running, 남은 시험 유닛·임시 폴더 없음 |
+| `lab.py selftest` (systemd 없이 같은 사슬) | 수신기 기동, dead-man ping, 수신 시험 코드 전송·확인(자동), PROCESS_DOWN 0.6초, CANCEL_UNCONFIRMED 1.0초, dead-man 경보 4.2초(판정 4초), `--notify-unit-failure` 웹훅 수신, 임시 폴더 삭제 — PASS |
+| `tests/test_item71_lab.py` | 임시 경로·loopback·텔레그램/키 비움 확인, 실전 같은 경로·외부 웹훅·키 설정이면 거부, 시험 접두사 아닌 유닛 이름이면 `systemctl` 호출 전에 거부, `run` 은 `--confirm` 없이 거부, `cleanup` 은 접두사 파일만 지움 |
+
+**아직 안 한 것 (2단계)**: `lab.py run --confirm v29-item71-test` 실제 설치·실측. Type=notify READY, SIGKILL 재시작,
+WatchdogSec 강제 종료, OnFailure(자동 재시작 실패·단독 실패), dead-man 경보, 대체 웹훅 수신 사람 확인은 그때 잰다.
+실제 키움 주문 수명주기는 모의 자격증명이 없어 이번에도 미검증이다.

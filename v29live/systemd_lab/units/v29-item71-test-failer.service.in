@@ -1,0 +1,9 @@
+# item 71 실측 전용 (lab.py 가 설치·삭제). 곧바로 실패해서 OnFailure 가 실제로 불리는지만 본다.
+[Unit]
+Description=v29 item71 TEST always-failing unit (OnFailure check)
+OnFailure=v29-item71-test-alert@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/false
+Restart=no

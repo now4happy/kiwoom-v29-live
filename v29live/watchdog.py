@@ -207,6 +207,8 @@ class Watchdog:
         self.watch_stale_s = max(self.heartbeat_stale_s, self.watch_interval_s * 3.0)
         self.query_failure_alert_s = float(r.get("query_failure_alert_s", 60))
         self.max_consecutive_errors = int(r.get("max_consecutive_errors", 5))
+        # 취소 전송(kt10003) 한 번이 끝날 시간(키움 timeout)보다 넉넉히 둔다: 전송 중인 취소를 경보로 오판하지 않게.
+        self.cancel_unconfirmed_grace_s = max(30.0, 2.0 * float((cfg.get("kiwoom") or {}).get("timeout_s", 10)))
         self.escalate_count = int(r.get("alert_failure_escalate_count", 3))
         self.poll_s = float(r.get("watchdog_poll_s", 10))
         self.cooldown_s = float(r.get("watchdog_alert_cooldown_s", 120))
@@ -421,6 +423,7 @@ class Watchdog:
             "alert_stats": None,
             "pending_alerts": 0,
             "halts": {},
+            "cancel_unconfirmed": [],
         }
         if not out["exists"]:
             return out
@@ -445,6 +448,19 @@ class Watchdog:
                     elapsed = (now_dt - q_since).total_seconds()
                     if q_cnt >= self.max_consecutive_errors or elapsed >= self.query_failure_alert_s:
                         out["query_failures"].append((row["id"], row["code"], q_cnt, elapsed))
+
+            # item 71: 취소 의도는 기록됐는데 결과(정상·거부)가 기록되지 않은 주문 (전송 전 종료·응답 불명·기록 실패).
+            # 매매 프로세스가 죽었거나 DB 쓰기가 막혀 자기 알림을 못 내도, 읽기만 하는 감시견이 밖으로 알린다.
+            order_cols = {r[1] for r in con.execute("pragma table_info(orders)")}
+            if "cancel_pending" in order_cols and "cancel_at" in order_cols:
+                for row in con.execute(
+                    "select id, code, ord_no, cancel_at from orders "
+                    "where state='CANCELING' and cancel_pending=1 order by id"
+                ):
+                    ca = _parse_ts(row["cancel_at"])
+                    if ca is not None and (now_dt - ca).total_seconds() >= self.cancel_unconfirmed_grace_s:
+                        out["cancel_unconfirmed"].append(
+                            (row["id"], row["code"], row["ord_no"], (now_dt - ca).total_seconds()))
 
             kv_alert = con.execute("select value from kv where key='alert_stats'").fetchone()
             if kv_alert:
@@ -602,6 +618,18 @@ class Watchdog:
                         "severity": "critical",
                         "msg": "미정리 주문 #%s(%s, %s) 기한 초과 미처리 감지" % sample,
                     })
+
+        # 2c) 취소 결과 미확정 주문 (프로세스 생존 여부와 무관하게 DB 에서 직접 관측)
+        if db["cancel_unconfirmed"]:
+            oid, code, ord_no, age = db["cancel_unconfirmed"][0]
+            incidents.append({
+                "kind": "CANCEL_UNCONFIRMED",
+                "key": "CANCEL_UNCONFIRMED",
+                "severity": "critical",
+                "msg": "취소 결과 미확정 주문 %d건: #%s(%s, 주문번호 %s) 취소 의도 뒤 %.0f초 동안 접수·거부 기록 없음 "
+                       "(전송 전 종료·응답 불명·DB 기록 실패). 자동 재취소 안 함, 계좌에서 미체결·체결 수동 확인" % (
+                           len(db["cancel_unconfirmed"]), oid, code, ord_no, age),
+            })
 
         # 3) 키움 조회 장애 및 시세 루프 정지 감지
         # 시작 중이면 heartbeat 는 이전 프로세스 것이므로 시세 루프 판단에 쓰지 않는다.

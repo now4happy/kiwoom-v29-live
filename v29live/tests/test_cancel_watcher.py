@@ -760,10 +760,14 @@ class TestProcessKillAndDeadlineRestoration(_Base):
         self.assertEqual(restored["cancel_at"], orig_cancel_at)
         self.assertEqual(restored["watch_deadline_at"], orig_deadline)
 
-        # Must NEVER auto-re-cancel; stays WAIT until restored deadline (09:10:03), then HALTs.
+        # Must NEVER auto-re-cancel. item 71: the cancel result was never recorded (cancel_pending=1), so the
+        # cancel state is unknown -> HALT on the first watch after restart (policy: HALT + immediate alert),
+        # not at the restored deadline (09:10:03). Before item 71 this waited for the deadline.
+        self.assertEqual(restored["cancel_pending"], 1)
         recovered.watch_orders()
         self.assertEqual(self.api_count(fake, "kt10003"), 0)
-        self.assertNotIn(CODE, recovered.halts())
+        self.assertIn(CODE, recovered.halts())
+        self.assertIn("취소 결과 미기록", recovered.halts()[CODE])
 
         self.advance_watch(recovered, clock, seconds=100)  # 09:08:23 + 100s = 09:10:03
         self.assertIn(CODE, recovered.halts())

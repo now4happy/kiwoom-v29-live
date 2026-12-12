@@ -7,13 +7,18 @@
 - 계좌 보유수량이 이 프로그램 DB 수량과 다르거나, 같은 종목에 이 프로그램 것이 아닌 미체결이 있으면
   다른 프로그램(매직스플릿)·수동 주문과 겹친 것으로 보고 그 종목 주문을 멈춘다.
 """
+import logging
 import re
+import sqlite3
 import threading
 from datetime import datetime, timedelta
 from math import isfinite
 
 from .kiwoom_client import KST, KiwoomError, OrderRejected, OrderUnknown
 from .trader import FEE
+
+# DB 쓰기 실패를 알리는 로그는 DB(이벤트 행·알림 아웃박스)를 거치지 않는다: 잠금 중에 busy timeout 을 더 쌓지 않게.
+db_fail_log_ = logging.getLogger("v29live")
 
 DONE, WAIT, HALT = "done", "wait", "halt"
 SUBMIT_WINDOW_S = 10
@@ -59,6 +64,32 @@ class Broker:
         self.account = "%s(%s)" % (cfg.get("account_label") or "계좌", "real" if self.mode == "real" else "mock")
         self._lock = lock or threading.RLock()
         self._lock_for_code = lock_for_code
+        # item 71: DB 에 아직 기록하지 못한 취소 응답 {oid: (outcome, note)}. 같은 프로세스 안에서는 이 값이 우선하고
+        # 다음 settle() 에서 다시 기록한다. 프로세스가 죽으면 사라지며, 그때는 DB 의 cancel_pending=1 이 남아 '불명'이 된다.
+        self._cancel_resp = {}
+
+    def _cancel_unconfirmed(self, o):
+        """취소를 의도(기록)했는데 결과가 확정되지 않았는가 (전송 전 종료·응답 불명·결과 기록 실패)."""
+        if o.get("state") != "CANCELING" or not o.get("cancel_at"):
+            return False
+        mem = self._cancel_resp.get(o["id"])
+        if mem is not None:
+            return mem[0] == "UNKNOWN"
+        return bool(o.get("cancel_pending"))
+
+    def _persist_cancel_resp(self, oid):
+        """메모리의 취소 응답을 DB 에 기록한다. -> 기록 성공 여부 (실패해도 예외를 내지 않는다)."""
+        mem = self._cancel_resp.get(oid)
+        if mem is None:
+            return True
+        try:
+            self.s.record_cancel_response(oid, mem[0], note=mem[1])
+        except sqlite3.Error as e:
+            db_fail_log_.error("[CANCEL-RECORD-FAIL] #%s 취소 응답(%s) DB 기록 실패: %s: %s",
+                               oid, mem[0], type(e).__name__, e)
+            return False
+        self._cancel_resp.pop(oid, None)
+        return True
 
     def _code_lock(self, code):
         return self._lock_for_code(code) if self._lock_for_code is not None else self._lock
@@ -360,7 +391,10 @@ class Broker:
             if st == "HALT" and (o["note"] or "").startswith(RECOVERY_CONFLICT):
                 return HALT, o["note"][len(RECOVERY_CONFLICT):]
             if st == "DONE":
+                self._cancel_resp.pop(oid, None)
                 return DONE, int(o["filled_qty"] or 0), float(o["avg_px"] or 0)
+            if oid in self._cancel_resp and self._persist_cancel_resp(oid):
+                o = self.s.order(oid)
             now_dt = self.now()
             now_ts = now_dt.isoformat(timespec="seconds")
             checks = int(o["checks"] or 0) + (1 if increment_checks else 0)
@@ -378,9 +412,21 @@ class Broker:
             if not unknown:
                 limit += risk["cancel_wait_bars"]
 
+            db_failed = []     # 이 호출에서 DB 쓰기가 한 번 실패했으면 부수 기록은 건너뛴다 (busy timeout 누적 방지)
+
+            def bookkeeping(fn, *a, **kw):
+                if db_failed:
+                    return None
+                try:
+                    return fn(*a, **kw)
+                except sqlite3.Error as e:
+                    db_failed.append(e)
+                    db_fail_log_.error("[ORDER-DB-FAIL] #%s 주문 감시 기록 실패: %s: %s", oid, type(e).__name__, e)
+                    return None
+
             def unresolved(reason, force_halt=False, query_err=False):
                 if not query_err:
-                    self.s.update_order(oid, query_fail_count=0, query_fail_since=None)
+                    bookkeeping(self.s.update_order, oid, query_fail_count=0, query_fail_since=None)
                 if force_halt or timed_out or checks >= limit:
                     cur = self.s.order(oid)
                     full_reason = reason if not timed_out else "%s (경과 시간 초과)" % reason
@@ -390,7 +436,9 @@ class Broker:
                 return WAIT, reason
 
             ymd = (o["bar_day"] or o["created_at"][:10]).replace("-", "")
-            cancel_unknown = False
+            # 재시작 뒤·이전 호출에서 취소 결과가 확정되지 않은 채 남았으면(전송 전 종료·응답 불명·기록 실패) 처음부터 불명.
+            cancel_unknown = self._cancel_unconfirmed(o)
+            restored_unknown = cancel_unknown and oid not in self._cancel_resp
             try:
                 if unknown:
                     opens = self.c.open_orders()
@@ -442,11 +490,18 @@ class Broker:
                             oid, o["code"], o["ord_no"], now_ts, o["submitted_at"])))
                         try:
                             self.c.cancel(o["code"], o["ord_no"])
+                            resp = ("OK", None)
                         except OrderUnknown as e:
-                            cancel_unknown = True
-                            self.s.update_order(oid, note=_join(o["note"], str(e)))
+                            resp = ("UNKNOWN", _join(o["note"], str(e)))
                         except OrderRejected as e:
-                            self.s.update_order(oid, note=_join(o["note"], str(e)))
+                            resp = ("REJECTED", _join(o["note"], str(e)))
+                        # 응답을 먼저 메모리에 둔다: DB 기록이 실패해도(잠금) 이 호출과 다음 호출이 응답을 안다.
+                        # 기록 전 프로세스가 죽으면 claim_cancel 의 cancel_pending=1 이 남아 재시작 뒤 '불명'으로 본다.
+                        self._cancel_resp[oid] = resp
+                        cancel_unknown = resp[0] == "UNKNOWN"
+                        restored_unknown = False
+                        if not self._persist_cancel_resp(oid):
+                            db_failed.append("cancel-record")
                     o = self.s.order(oid)
                     deadline = self.cancel_deadline(o)
                     timed_out = deadline is not None and now_dt >= deadline
@@ -454,8 +509,12 @@ class Broker:
                 no = _no(o["ord_no"])
                 opens = self.c.open_orders()
                 if any(_no(r["ord_no"]) == no for r in opens):
-                    msg = ("취소 응답 불명 후 미체결 잔존 (주문번호 %s)" % o["ord_no"]
-                           if cancel_unknown else "취소 확인 대기 (주문번호 %s)" % o["ord_no"])
+                    if restored_unknown:
+                        msg = "취소 결과 미기록(전송 전 종료·응답 불명·기록 실패) 후 미체결 잔존 (주문번호 %s)" % o["ord_no"]
+                    elif cancel_unknown:
+                        msg = "취소 응답 불명 후 미체결 잔존 (주문번호 %s)" % o["ord_no"]
+                    else:
+                        msg = "취소 확인 대기 (주문번호 %s)" % o["ord_no"]
                     result = unresolved(msg, force_halt=cancel_unknown)
                 else:
                     fills = [f for f in self.c.fills() if _no(f["ord_no"]) == no]
@@ -483,6 +542,7 @@ class Broker:
                             else:
                                 avg = amt / qty if qty else 0.0
                                 self.s.mark_done(oid, qty, avg, now_ts)
+                                self._cancel_resp.pop(oid, None)
                                 if 0 < qty < o["qty"]:
                                     pending_logs.append(("warning", "[PARTIAL] #%s %s %s/%s주 체결 @%.2f" % (
                                         oid, o["code"], qty, o["qty"], avg)))
@@ -491,7 +551,7 @@ class Broker:
                 cur = self.s.order(oid)
                 fail_count = int(cur.get("query_fail_count") or 0) + 1
                 fail_since = cur.get("query_fail_since") or now_ts
-                self.s.update_order(oid, query_fail_count=fail_count, query_fail_since=fail_since)
+                bookkeeping(self.s.update_order, oid, query_fail_count=fail_count, query_fail_since=fail_since)
                 result = unresolved("주문 대조 조회 실패: %s" % e, force_halt=cancel_unknown, query_err=True)
         for lc in pending_logs:
             self.log(*lc)

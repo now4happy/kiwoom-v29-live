@@ -1,0 +1,10 @@
+# item 71 실측 전용 (lab.py 가 설치·삭제). OnFailure 알림 유닛: 실제 --notify-unit-failure 경로로 대체 웹훅에 알린다.
+[Unit]
+Description=v29 item71 TEST unit failure alert (%i)
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@PY@ -X utf8 -m v29live.watchdog --config @CFG@ --notify-unit-failure %i
+TimeoutStartSec=60
