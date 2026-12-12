@@ -993,8 +993,9 @@ class Watchdog:
     def run_forever(self, max_cycles=None):
         """systemd Type=notify: 첫 점검 뒤 READY=1, 매 점검 성공 뒤 WATCHDOG=1.
 
-        점검이 예외로 끝나면 WATCHDOG=1 을 보내지 않는다 → WatchdogSec 초과 시 systemd 가 감시견을 재시작하고
-        OnFailure 유닛이 알린다. 감시견이 멈춘(hang) 경우도 같은 경로로 감지된다.
+        점검이 예외로 끝나면 WATCHDOG=1 을 보내지 않는다 → WatchdogSec 초과 시 systemd 가 감시견을 강제 종료·재시작하고
+        유닛의 ExecStopPost(--notify-unit-stop)가 알린다. 감시견이 멈춘(hang) 경우도 같은 경로로 감지된다.
+        (OnFailure 는 자동 재시작에서 불리지 않는다: item 71 실측, systemd 249. 재시작을 포기해 failed 가 될 때만 불린다.)
         """
         cycles = 0
         ready_sent = False
@@ -1013,6 +1014,23 @@ class Watchdog:
             self.sleep(self.poll_s)
 
 
+def unit_stop_event(unit, env=None):
+    """systemd ExecStopPost 용 판정: 정상 종료(SERVICE_RESULT=success)가 아니면 알릴 문구를 돌려준다.
+
+    item 71 실측(systemd 249, 사용자 매니저): Restart= 로 자동 재시작되는 실패(WatchdogSec 타임아웃·SIGKILL·
+    비정상 종료)에서는 유닛이 failed 상태를 거치지 않아 OnFailure 가 불리지 않았다. ExecStopPost 는 자동 재시작
+    때도 매번 실행되고 SERVICE_RESULT·EXIT_CODE·EXIT_STATUS 를 받으므로 이 경로로 감시견 자신의 중단을 알린다.
+    SERVICE_RESULT 가 없으면(systemd 밖에서 실행 등) 판정할 수 없으므로 알린다(놓치는 쪽보다 낫다).
+    """
+    env = os.environ if env is None else env
+    result = env.get("SERVICE_RESULT", "")
+    if result == "success":
+        return None
+    return ("systemd 유닛 비정상 종료: %s (result=%s, exit=%s/%s). 자동 재시작되면 OnFailure 는 불리지 않으므로 "
+            "이 알림이 중단 기록이다. 감시견이면 재시작까지 매매 프로세스 감시가 없었음"
+            % (unit, result or "unknown", env.get("EXIT_CODE", "") or "-", env.get("EXIT_STATUS", "") or "-"))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="v29live.watchdog")
     ap.add_argument("--config", required=True)
@@ -1025,6 +1043,8 @@ def main(argv=None):
     ap.add_argument("--fallback-confirm", metavar="CODE", help="받은 수신 시험 코드를 기록한다")
     ap.add_argument("--notify-unit-failure", metavar="UNIT",
                     help="systemd OnFailure 용: 감시견/매매 유닛 실패를 텔레그램·대체 경로로 직접 알린다")
+    ap.add_argument("--notify-unit-stop", metavar="UNIT",
+                    help="systemd ExecStopPost 용: SERVICE_RESULT 가 success 가 아니면(자동 재시작 포함) 알린다")
     a = ap.parse_args(argv)
     try:
         cfg = C.load(a.config)
@@ -1056,6 +1076,14 @@ def main(argv=None):
             level="critical",
             critical=True,
         )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["delivered"] else 1
+    if a.notify_unit_stop:
+        msg = unit_stop_event(a.notify_unit_stop)
+        if msg is None:
+            print(json.dumps({"kind": "UNIT_STOPPED_ABNORMAL", "skipped": "SERVICE_RESULT=success"}))
+            return 0
+        res = wd._notify("UNIT_STOPPED_ABNORMAL", msg, wd.now(), level="critical", critical=True)
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res["delivered"] else 1
     if a.status:

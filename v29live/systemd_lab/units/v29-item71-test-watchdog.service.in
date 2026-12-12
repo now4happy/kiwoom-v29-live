@@ -13,6 +13,7 @@ NotifyAccess=main
 WorkingDirectory=@REPO@
 Environment=PYTHONUNBUFFERED=1
 ExecStart=@PY@ -X utf8 -m v29live.watchdog --config @CFG@
+ExecStopPost=-@PY@ -X utf8 -m v29live.watchdog --config @CFG@ --notify-unit-stop %n
 WatchdogSec=6
 TimeoutStartSec=30
 TimeoutAbortSec=3

@@ -44,6 +44,8 @@ PREFIX = "v29-item71-test-"
 UNITS = ("webhook", "trader", "watchdog", "failer")
 TEMPLATE_UNIT = PREFIX + "alert@.service"
 LAB_TMP_PREFIX = PREFIX + "lab-"
+# 템플릿 인스턴스(alert@)를 시작하면 사용자 매니저가 이 슬라이스를 만든다. 비어도 active 로 남으므로 정리 대상이다.
+ALERT_SLICE = "app-" + (PREFIX + "alert").replace("-", "\\x2d") + ".slice"
 KST = timezone(timedelta(hours=9))
 # 실전 경로로 보이면 거부한다 (이 도구는 임시 디렉터리만 쓴다)
 FORBIDDEN_PATH_PARTS = ("/etc/kiwoom-v29-live", "/var/lib/kiwoom-v29-live", "/opt/kiwoom-v29-live")
@@ -76,14 +78,14 @@ def unit_name(short):
 
 
 def assert_test_unit(name):
-    if not name.startswith(PREFIX):
+    if not (name.startswith(PREFIX) or name == ALERT_SLICE):
         raise SystemExit("거부: 시험 전용 접두사(%s)가 아닌 유닛 %r" % (PREFIX, name))
 
 
 def sctl(*args, check=False, capture=True, timeout=30):
     """systemctl --user. 유닛 이름 인자는 반드시 시험 접두사여야 한다."""
     for a in args:
-        if a.endswith(".service") or a.endswith(".target"):
+        if a.endswith((".service", ".target", ".slice")):
             assert_test_unit(a)
     cmd = ["systemctl", "--user"] + list(args)
     r = subprocess.run(cmd, env=user_env(), capture_output=capture, text=True, timeout=timeout)
@@ -376,6 +378,20 @@ def find_webhook(path, since_epoch, needle):
     return None
 
 
+def find_alert(path, since_epoch, kind, unit):
+    """since_epoch 이후 받은 대체 웹훅 중 payload kind 가 정확히 kind 이고 msg 에 unit 이 든 첫 기록.
+
+    OnFailure(UNIT_FAILED)와 ExecStopPost(UNIT_STOPPED_ABNORMAL)는 둘 다 유닛 이름을 담으므로 kind 로 구분한다.
+    """
+    for r in read_received(path):
+        if r.get("kind") != "WEBHOOK" or r.get("recv_epoch", 0) < since_epoch:
+            continue
+        p = r.get("payload") or {}
+        if p.get("kind") == kind and unit in str(p.get("msg") or ""):
+            return r
+    return None
+
+
 def find_kind(path, since_epoch, kind):
     for r in read_received(path):
         if r.get("kind") == kind and r.get("recv_epoch", 0) >= since_epoch:
@@ -416,7 +432,9 @@ def existing_test_units():
     files = sorted(glob.glob(os.path.join(user_unit_dir(), PREFIX + "*")))
     r = sctl("list-units", "--all", "--plain", "--no-legend", PREFIX + "*")
     loaded = [ln.split()[0] for ln in (r.stdout or "").splitlines() if ln.strip()]
-    return files, [u for u in loaded if u.startswith(PREFIX)]
+    r = sctl("list-units", "--all", "--plain", "--no-legend", ALERT_SLICE)
+    loaded += [ln.split()[0] for ln in (r.stdout or "").splitlines() if ln.strip()]
+    return files, [u for u in loaded if u.startswith(PREFIX) or u == ALERT_SLICE]
 
 
 def cmd_check(a=None):
@@ -438,8 +456,37 @@ def cmd_check(a=None):
             res["ok"] = False
             res["notes"].append("이전 시험 유닛이 남아 있음: lab.py cleanup 먼저 실행")
     res["leftover_lab_dirs"] = sorted(glob.glob(os.path.join(tempfile.gettempdir(), LAB_TMP_PREFIX + "*")))
+    res["leftover_crash_reports"] = lab_crash_reports()
+    if res["leftover_lab_dirs"] or res["leftover_crash_reports"]:
+        res["ok"] = False
+        res["notes"].append("이전 시험 임시 폴더·크래시 보고서가 남아 있음: lab.py cleanup 먼저 실행")
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["ok"] else 1
+
+
+CRASH_DIR = "/var/crash"
+
+
+def lab_crash_reports():
+    """이 시험(임시 lab 경로가 명령줄에 든 프로세스)이 남긴 apport 크래시 보고서만 찾는다.
+
+    WatchdogSec 타임아웃은 systemd 가 SIGABRT 로 죽이므로(운영과 같은 기본값) Ubuntu 에서는 apport 가
+    /var/crash 에 보고서를 남긴다. 내 uid 소유이고 ProcCmdline 에 시험 임시 폴더 접두사가 든 것만 대상이다.
+    """
+    out = []
+    for f in sorted(glob.glob(os.path.join(CRASH_DIR, "*.crash"))):
+        try:
+            if os.stat(f).st_uid != os.getuid():
+                continue
+            with open(f, "rb") as fh:
+                head = fh.read(65536)
+        except OSError:
+            continue
+        for line in head.split(b"\n"):
+            if line.startswith(b"ProcCmdline:") and LAB_TMP_PREFIX.encode() in line:
+                out.append(f)
+                break
+    return out
 
 
 def cleanup(lab=None, quiet=False):
@@ -452,12 +499,20 @@ def cleanup(lab=None, quiet=False):
         report["errors"].append("list-units: %s" % e)
     names = sorted(set(loaded) | {unit_name(u) for u in UNITS})
     for n in names:
+        if n == ALERT_SLICE:
+            continue   # 서비스가 모두 멈춘 뒤 맨 끝에 멈춘다
         try:
             sctl("stop", n, timeout=60)
             sctl("disable", n)
             report["stopped"].append(n)
         except Exception as e:
             report["errors"].append("stop %s: %s" % (n, e))
+    try:
+        r = sctl("stop", ALERT_SLICE, timeout=60)
+        if r.returncode == 0:
+            report["stopped"].append(ALERT_SLICE)
+    except Exception as e:
+        report["errors"].append("stop %s: %s" % (ALERT_SLICE, e))
     for n in names:
         try:
             sctl("reset-failed", n)
@@ -482,12 +537,22 @@ def cleanup(lab=None, quiet=False):
         if os.path.basename(os.path.realpath(d)).startswith(LAB_TMP_PREFIX) and os.path.isdir(d):
             shutil.rmtree(d, ignore_errors=True)
             report["removed_dirs"].append(d)
+    report["removed_crash_reports"] = []
+    for f in lab_crash_reports():
+        try:
+            os.remove(f)
+            report["removed_crash_reports"].append(f)
+        except OSError as e:
+            report["errors"].append("rm %s: %s" % (f, e))
     try:
         files, loaded = existing_test_units()
         report["left_files"], report["left_units"] = files, loaded
     except Exception as e:
         report["errors"].append("verify: %s" % e)
-    report["clean"] = not report.get("left_files") and not report.get("left_units")
+    report["left_lab_dirs"] = sorted(glob.glob(os.path.join(tempfile.gettempdir(), LAB_TMP_PREFIX + "*")))
+    report["left_crash_reports"] = lab_crash_reports()
+    report["clean"] = not (report.get("left_files") or report.get("left_units") or report["left_lab_dirs"]
+                           or report["left_crash_reports"])
     if not quiet:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     return report
@@ -576,7 +641,8 @@ def cmd_run(a):
             pass
         rep = cleanup(lab=meta["lab"], quiet=True)
         rec.step("cleanup", rep["clean"], left_files=rep.get("left_files"), left_units=rep.get("left_units"),
-                 errors=rep["errors"])
+                 left_lab_dirs=rep.get("left_lab_dirs"), left_crash_reports=rep.get("left_crash_reports"),
+                 removed_crash_reports=len(rep.get("removed_crash_reports") or []), errors=rep["errors"])
         write_results(out_dir, rec, meta)
 
     atexit.register(do_cleanup)
@@ -643,7 +709,7 @@ def run_steps(a, meta, rec):
     down, dt_down = wait_for(lambda: find_webhook(got_path, e0, "PROCESS_DOWN"), 20)
     new, dt_restart = wait_for(lambda: (main_pid(T) not in (0, pid0)) and main_pid(T), 30)
     rest, dt_rest_alert = wait_for(lambda: find_webhook(got_path, e0, "PROCESS_RESTARTED"), 30)
-    onf, _ = wait_for(lambda: find_webhook(got_path, e0, T), 8)
+    onf, _ = wait_for(lambda: find_alert(got_path, e0, "UNIT_FAILED", T), 8)
     rec.step("trader_sigkill_process_down_alert", down is not None, latency_s=dt_down)
     rec.step("trader_sigkill_restart", bool(new), latency_s=dt_restart, old_pid=pid0, new_pid=new,
              nrestarts=int(show(T, "NRestarts").get("NRestarts") or 0) - nr0)
@@ -660,19 +726,48 @@ def run_steps(a, meta, rec):
 
     # 8) WatchdogSec: 감시견을 SIGSTOP 으로 멈춘다 -> systemd watchdog 타임아웃 -> 강제 종료·재시작, OnFailure?
     #    같은 구간에 dead-man ping 이 끊기므로 수신기의 dead-man 경보도 잰다.
+    #    Result 는 재시작이 끝나면 success 로 돌아가므로, 재시작 대기(RestartSec) 동안 관측한 값을 모은다.
+    #    통과 조건: 재시작 전 Result=watchdog 관측 + 새 pid (다른 이유로 죽고 재시작된 것과 구분).
     pid0 = main_pid(D)
     nr0 = int(show(D, "NRestarts").get("NRestarts") or 0)
     e0 = time.time()
+    t_stop = time.monotonic()
     sctl("kill", "--signal=SIGSTOP", D, check=True)
-    dm, dt_dm = wait_for(lambda: find_kind(got_path, e0, "DEADMAN_ALARM"), 40)
-    new, dt_new = wait_for(lambda: (main_pid(D) not in (0, pid0)) and main_pid(D), 60)
+    seen_results = []
+    t_wd = [None]
+
+    def _hang_restarted():
+        p = show(D, "MainPID", "Result")
+        res = p.get("Result")
+        if res and res not in seen_results:
+            seen_results.append(res)
+        if res == "watchdog" and t_wd[0] is None:
+            t_wd[0] = time.monotonic() - t_stop
+        try:
+            mp = int(p.get("MainPID") or 0)
+        except ValueError:
+            mp = 0
+        return (mp not in (0, pid0)) and mp
+
+    new, dt_new = wait_for(_hang_restarted, 60, step=0.1)
+    dm = find_kind(got_path, e0, "DEADMAN_ALARM")
+    dt_dm = None if dm is None else round(dm["recv_epoch"] - e0, 3)
+    if dm is None:
+        dm, dt_dm = wait_for(lambda: find_kind(got_path, e0, "DEADMAN_ALARM"), 10)
     props = show(D, "NRestarts", "Result", "ActiveState")
-    onf, _ = wait_for(lambda: find_webhook(got_path, e0, D), 10)
+    onf, _ = wait_for(lambda: find_alert(got_path, e0, "UNIT_FAILED", D), 10)
+    stp = find_alert(got_path, e0, "UNIT_STOPPED_ABNORMAL", D)
     resumed, dt_res = wait_for(lambda: find_kind(got_path, e0, "DEADMAN_RESUMED"), 20)
-    rec.step("watchdogsec_hang_killed_restarted", bool(new), latency_s=dt_new, old_pid=pid0, new_pid=new,
-             nrestarts=int(props.get("NRestarts") or 0) - nr0, result=props.get("Result"))
+    rec.step("watchdogsec_hang_killed_restarted", bool(new) and "watchdog" in seen_results, latency_s=dt_new,
+             old_pid=pid0, new_pid=new, nrestarts=int(props.get("NRestarts") or 0) - nr0,
+             result_seen=seen_results, watchdog_result_after_s=None if t_wd[0] is None else round(t_wd[0], 2),
+             result_after_restart=props.get("Result"))
     rec.step("deadman_alarm_on_watchdog_hang", dm is not None, latency_s=dt_dm)
     rec.step("watchdog_onfailure_on_watchdog_timeout", onf is not None, expected_unknown=True)
+    rec.step("watchdog_stoppost_alert_on_watchdog_timeout",
+             stp is not None and "result=watchdog" in str((stp.get("payload") or {}).get("msg")),
+             latency_s=None if stp is None else round(stp["recv_epoch"] - e0, 3),
+             note="ExecStopPost --notify-unit-stop (SERVICE_RESULT=watchdog)")
     rec.step("deadman_resumed_after_restart", resumed is not None, latency_s=dt_res)
 
     # 9) 감시견 SIGKILL -> Restart=always
@@ -680,8 +775,13 @@ def run_steps(a, meta, rec):
     e0 = time.time()
     sctl("kill", "--signal=SIGKILL", D, check=True)
     new, dt_new = wait_for(lambda: (main_pid(D) not in (0, pid0)) and main_pid(D), 30)
-    onf, _ = wait_for(lambda: find_webhook(got_path, e0, D), 8)
+    stp, _ = wait_for(lambda: find_alert(got_path, e0, "UNIT_STOPPED_ABNORMAL", D), 15)
+    onf, _ = wait_for(lambda: find_alert(got_path, e0, "UNIT_FAILED", D), 8)
     rec.step("watchdog_sigkill_restart", bool(new), latency_s=dt_new)
+    rec.step("watchdog_stoppost_alert_on_sigkill",
+             stp is not None and "result=signal" in str((stp.get("payload") or {}).get("msg")),
+             latency_s=None if stp is None else round(stp["recv_epoch"] - e0, 3),
+             note="ExecStopPost --notify-unit-stop (SERVICE_RESULT=signal)")
     rec.step("watchdog_onfailure_on_sigkill", onf is not None, expected_unknown=True)
 
     # 10) 감시견 정지(stop) -> dead-man 경보 (서버·감시견 전체 중단 흉내)
@@ -690,12 +790,15 @@ def run_steps(a, meta, rec):
     sctl("stop", D, check=True)
     dm, dt_dm = wait_for(lambda: find_kind(got_path, e0, "DEADMAN_ALARM"), 40)
     rec.step("deadman_alarm_on_watchdog_stop", dm is not None, latency_s=dt_dm)
+    # 정상 stop(SERVICE_RESULT=success)은 ExecStopPost 가 알리지 않아야 한다 (오경보 없음)
+    rec.step("watchdog_clean_stop_no_stoppost_alert",
+             find_alert(got_path, e0, "UNIT_STOPPED_ABNORMAL", D) is None)
     sctl("start", D, timeout=60)
 
     # 11) OnFailure 단독: 곧바로 실패하는 유닛 -> alert@ 유닛 -> --notify-unit-failure -> 대체 웹훅
     e0 = time.time()
     sctl("start", F)
-    got, dt = wait_for(lambda: find_webhook(got_path, e0, F), 30)
+    got, dt = wait_for(lambda: find_alert(got_path, e0, "UNIT_FAILED", F), 30)
     rec.step("onfailure_unit_alert_received", got is not None, latency_s=dt,
              failer_state=show(F, "ActiveState", "Result"))
 
@@ -770,6 +873,17 @@ def cmd_selftest(a):
                            text=True, timeout=60)
         got, dt = wait_for(lambda: find_webhook(meta["received"], e0, unit_name("failer")), 10)
         rec.step("notify_unit_failure_path", r.returncode == 0 and got is not None, latency_s=dt)
+        # ExecStopPost 경로: SERVICE_RESULT=watchdog 이면 알리고, success 면 알리지 않는다
+        wd_unit = unit_name("watchdog")
+        for result, want in (("watchdog", True), ("success", False)):
+            e1 = time.time()
+            env = dict(os.environ, SERVICE_RESULT=result, EXIT_CODE="dumped", EXIT_STATUS="ABRT")
+            r = subprocess.run([py, "-X", "utf8", "-m", "v29live.watchdog", "--config", meta["config"],
+                                "--notify-unit-stop", wd_unit], cwd=REPO, env=env, capture_output=True,
+                               text=True, timeout=60)
+            got, dt = wait_for(lambda: find_alert(meta["received"], e1, "UNIT_STOPPED_ABNORMAL", wd_unit),
+                               5 if want else 2)
+            rec.step("notify_unit_stop_%s" % result, r.returncode == 0 and (got is not None) == want, latency_s=dt)
     finally:
         for p in procs.values():
             if p.poll() is None:

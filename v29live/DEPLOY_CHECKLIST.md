@@ -53,7 +53,7 @@
 | D3 | 감시견 먼저 | 감시견을 먼저 시작하고 `--watchdog-once` 가 `NOT_STARTED`/정상으로 보이는지 확인한 뒤 매매 유닛 시작 |
 | D4 | `CHANGE_ME_USER`·경로 | 유닛의 사용자·`WorkingDirectory`·설정 경로를 서버에 맞게 바꿈 |
 | D5 | 다른 유닛과 관계 | 서버에 이미 있는 다른 매매 유닛(매직스플릿 등)과 이름·종목·계좌·DB 가 겹치지 않음 |
-| D6 | OnFailure 동작 | 이 서버의 systemd 버전에서 `Restart=` 재시작 때도 OnFailure 가 불리는지 확인 (미검증). 안 불리면 dead-man ping(B10)에 의존 |
+| D6 | OnFailure 동작 | item 71 격리 실측(systemd 249, 사용자 매니저): `Restart=` 자동 재시작(WatchdogSec 타임아웃·SIGKILL)에서는 OnFailure 가 **불리지 않음**, 곧바로 failed 가 되는 유닛에서는 불림. 감시견 자신의 중단은 유닛의 `ExecStopPost=… --notify-unit-stop %n` 이 알린다. 설치 뒤 시스템 유닛으로 같은 결과인지 확인 (시스템 매니저로는 미측정) |
 | D7 | WatchdogSec | 감시견이 멈추면 systemd 가 재시작하는지: 설치 뒤 `kill -STOP <감시견 pid>` 로 시험 (승인 필요) |
 
 ## E. 첫 실행 뒤 확인

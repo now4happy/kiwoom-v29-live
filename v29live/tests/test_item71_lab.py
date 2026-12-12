@@ -110,12 +110,89 @@ class TestLabSafety(unittest.TestCase):
         with patch.object(self.lab, "user_unit_dir", return_value=unit_dir), \
                 patch.object(self.lab, "sctl", side_effect=fake_sctl), \
                 patch.object(self.lab, "daemon_reload"), \
-                patch.object(self.lab.tempfile, "gettempdir", return_value=os.path.join(tmp, "none")):
+                patch.object(self.lab.tempfile, "gettempdir", return_value=os.path.join(tmp, "none")), \
+                patch.object(self.lab, "CRASH_DIR", os.path.join(tmp, "nocrash")):
             rep = self.lab.cleanup(quiet=True)
         self.assertTrue(os.path.exists(keep))
         self.assertFalse(os.path.exists(drop))
         self.assertTrue(rep["clean"])
         self.assertTrue(calls)
+
+    def test_alert_slice_is_the_only_extra_unit_allowed(self):
+        self.assertEqual(self.lab.ALERT_SLICE, "app-v29\\x2ditem71\\x2dtest\\x2dalert.slice")
+        self.lab.assert_test_unit(self.lab.ALERT_SLICE)
+        with patch.object(self.lab.subprocess, "run") as run:
+            for name in ("app.slice", "user.slice", "app-claude\\x2drc.slice", "kiwoom.slice"):
+                with self.assertRaises(SystemExit):
+                    self.lab.sctl("stop", name)
+            run.assert_not_called()
+
+    def test_crash_report_cleanup_only_matches_lab_processes(self):
+        tmp = self.make()["lab"]
+        crash = os.path.join(tmp, "crash")
+        os.makedirs(crash)
+        mine = os.path.join(crash, "_usr_bin_python3.10.1.crash")
+        other = os.path.join(crash, "_usr_bin_python3.10.2.crash")
+        with open(mine, "w") as f:
+            f.write("ProblemType: Crash\nProcCmdline: /usr/bin/python3 -m v29live.watchdog --config "
+                    "/tmp/v29-item71-test-lab-abc/config.json\nSignal: 6\n")
+        with open(other, "w") as f:
+            f.write("ProblemType: Crash\nProcCmdline: /usr/bin/python3 -m v29live.watchdog --config "
+                    "/etc/kiwoom-v29-live/config.json\nSignal: 6\n")
+        with patch.object(self.lab, "CRASH_DIR", crash):
+            self.assertEqual(self.lab.lab_crash_reports(), [mine])
+        with patch.object(self.lab, "CRASH_DIR", crash), patch.object(self.lab.os, "getuid", return_value=-5):
+            self.assertEqual(self.lab.lab_crash_reports(), [])  # 남의 uid 소유는 건드리지 않음
+
+    def test_lab_watchdog_unit_alerts_on_abnormal_stop(self):
+        units = self.lab.render_units(self.make())
+        wd = units["v29-item71-test-watchdog.service"]
+        self.assertRegex(wd, r"(?m)^ExecStopPost=-\S+ -X utf8 -m v29live.watchdog --config \S+ --notify-unit-stop %n$")
+
+
+SYSTEMD_DIR = os.path.join(HERE, "systemd")
+
+
+class TestUnitStopAlert(unittest.TestCase):
+    """item 71 실측 결과: Restart= 자동 재시작에서는 OnFailure 가 안 불린다 → ExecStopPost 로 감시견 중단을 알린다."""
+
+    def test_unit_stop_event_decision(self):
+        from v29live.watchdog import unit_stop_event
+        self.assertIsNone(unit_stop_event("u.service", {"SERVICE_RESULT": "success", "EXIT_CODE": "exited"}))
+        for res in ("watchdog", "signal", "exit-code", "core-dump", "timeout"):
+            msg = unit_stop_event("u.service", {"SERVICE_RESULT": res, "EXIT_CODE": "killed", "EXIT_STATUS": "9"})
+            self.assertIn("result=%s" % res, msg)
+            self.assertIn("u.service", msg)
+        self.assertIn("result=unknown", unit_stop_event("u.service", {}))  # systemd 밖: 판정 불가 → 알림
+
+    def test_production_watchdog_unit_has_stoppost_alert(self):
+        with open(os.path.join(SYSTEMD_DIR, "kiwoom-v29-live-watchdog.service"), encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+        post = [ln for ln in lines if ln.startswith("ExecStopPost=")]
+        self.assertEqual(len(post), 1)
+        self.assertTrue(post[0].startswith("ExecStopPost=-"), "알림 실패가 유닛 결과를 바꾸지 않게 '-'")
+        self.assertIn("-m v29live.watchdog --config /etc/kiwoom-v29-live/config.json --notify-unit-stop %n", post[0])
+        self.assertIn("Restart=always", lines)
+
+    def test_notify_unit_stop_cli(self):
+        from v29live.tests import helpers as H
+        from v29live.tests import test_independent_monitoring as M
+        from v29live.watchdog import main as wd_main
+        tmp = H.tmpdir()
+        self.addCleanup(tmp.cleanup)
+        wh = M.LoopbackWebhook()
+        self.addCleanup(wh.close)
+        p = H.write_cfg(tmp.name, mode="mock", risk={"daily_loss_limit_pct": 100.0, "alert_fallback_webhook": wh.url})
+        unit = "kiwoom-v29-live-watchdog.service"
+        with patch.dict(os.environ, {"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"}):
+            self.assertEqual(wd_main(["--config", p, "--notify-unit-stop", unit]), 0)
+        self.assertEqual(wh.snapshot(), [], "정상 stop 은 알리지 않음")
+        with patch.dict(os.environ, {"SERVICE_RESULT": "watchdog", "EXIT_CODE": "dumped", "EXIT_STATUS": "ABRT"}):
+            self.assertEqual(wd_main(["--config", p, "--notify-unit-stop", unit]), 0)
+        msgs = [pl["msg"] for _, pl in wh.snapshot()]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("UNIT_STOPPED_ABNORMAL", msgs[0])
+        self.assertIn("result=watchdog", msgs[0])
 
 
 if __name__ == "__main__":

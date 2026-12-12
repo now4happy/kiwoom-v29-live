@@ -675,3 +675,92 @@ python3 -X utf8 -m unittest discover -s v29live/tests -t .
 **아직 안 한 것 (2단계)**: `lab.py run --confirm v29-item71-test` 실제 설치·실측. Type=notify READY, SIGKILL 재시작,
 WatchdogSec 강제 종료, OnFailure(자동 재시작 실패·단독 실패), dead-man 경보, 대체 웹훅 수신 사람 확인은 그때 잰다.
 실제 키움 주문 수명주기는 모의 자격증명이 없어 이번에도 미검증이다.
+
+## 격리 systemd 실측 (2026-12-13, item 71 — 2/3단계)
+
+`lab.py check` → `selftest` → `run --confirm v29-item71-test --receipt auto` 를 GCP 서버(Ubuntu 22.04, systemd 249,
+Python 3.10.12)의 **사용자 매니저**에서 실행했다. 설치한 것은 `v29-item71-test-*` 사용자 유닛 5개와 `/tmp` 임시 폴더뿐이다.
+실전 유닛·설정·DB·계좌·키 접근 0건, 주문 0건, 외부 네트워크 0건(웹훅·dead-man 은 127.0.0.1 가짜 수신기).
+
+### 실행 전 검토 (lab.py)
+- 설치·삭제 대상: `~/.config/systemd/user/v29-item71-test-*` 와 `/tmp/v29-item71-test-lab-*` 만. `sctl()` 이 접두사가 아닌
+  유닛 이름을 `systemctl` 호출 전에 거부한다.
+- 매매 프로세스는 가짜(`trader-stub`: 락·heartbeat 만). 감시견은 실제 `v29live.watchdog` 를 임시 설정(mode=dryrun,
+  텔레그램·키 파일 비움, 웹훅·ping 은 loopback)으로 돌린다. 감시견 코드는 `systemctl` 을 부르지 않는다.
+- 임시 DB 는 lab 폴더 안 `Store` 로 새로 만든다. `validate_lab()` 이 실전 경로·외부 웹훅·키 설정이면 중단한다.
+
+### 실측값 (단위 초. 범위는 5회 실행, ExecStopPost·정상 stop 무알림 단계는 수정 뒤 2회)
+
+| 단계 | 결과 | 값 |
+|---|---|---|
+| 유닛 5개 설치 + daemon-reload | OK | 0.14 |
+| 감시견 `Type=notify` READY=1 (`systemctl start` 반환까지) | OK | 0.14–0.16 |
+| 첫 dead-man ping 수신 | OK | < 0.01 (시작 직후) |
+| 대체 웹훅 수신 시험(RECEIPT_TEST) 수신 | OK | < 0.01 |
+| 수신 코드 확인 | **AUTO** (프로그램이 수신 기록에서 코드를 읽어 `--fallback-confirm`) | 사람 확인은 **미실행** |
+| 가짜 매매 SIGKILL → PROCESS_DOWN 대체 웹훅 | OK | 0.80 |
+| 가짜 매매 Restart=on-failure 재시작 (새 pid, NRestarts +1) | OK | 2.33–2.54 (RestartSec=3 포함) |
+| PROCESS_RESTARTED 대체 웹훅 | OK | 0.60–0.80 (재시작 감지 뒤) |
+| 임시 DB 취소 결과 미기록 주문 → CANCEL_UNCONFIRMED | OK | 1.00 |
+| 감시견 SIGSTOP → `Watchdog timeout (limit 6s)` → SIGABRT → `Result=watchdog` | OK | Result=watchdog 관측 5.9–6.03 |
+| 위 강제 종료 → Restart=always 재시작 (새 pid) | OK | 9.72–9.88 (6 + 코어 처리 약 1.7 + RestartSec 2) |
+| 감시견 멈춘 동안 DEADMAN_ALARM (판정 5초) | OK | 5.21–5.26 |
+| 재시작 뒤 DEADMAN_RESUMED | OK | 재시작 직후 |
+| **ExecStopPost** `UNIT_STOPPED_ABNORMAL result=watchdog` | OK | 7.66–7.74 |
+| 감시견 SIGKILL → Restart=always 재시작 | OK | 2.31 |
+| **ExecStopPost** `UNIT_STOPPED_ABNORMAL result=signal` | OK | 0.11–0.15 |
+| 감시견 정상 stop → DEADMAN_ALARM | OK | 4.23–5.24 |
+| 감시견 정상 stop 에서 ExecStopPost 알림 없음 | OK | — |
+| 곧바로 실패하는 유닛 → OnFailure → `alert@` → `--notify-unit-failure` → 대체 웹훅 | OK | 0.20–0.40 |
+| 가짜 매매 SIGTERM → PROCESS_STOPPED, PROCESS_DOWN 없음 | OK | 0.40–0.81 |
+| OnFailure: 자동 재시작 실패(매매 SIGKILL / 감시견 WatchdogSec / 감시견 SIGKILL) | **불리지 않음** (관측값, 5회 모두) | — |
+| 정리 | clean | 아래 |
+
+저널(사용자 매니저)로 WatchdogSec 경로를 따로 확인했다: `Sent signal SIGSTOP` → 5.85초 뒤 `Watchdog timeout (limit 6s)!` →
+`Killing process … with signal SIGABRT` → `Failed with result 'watchdog'` → `Scheduled restart job, restart counter is at 1`.
+같은 구간에 `Triggering OnFailure=` 는 failer 유닛에서만 나왔다.
+
+### 실측이 찾은 결함과 수정
+
+1. **감시견 자신의 중단이 알림 없이 지나감 (설계 결함)**. `run_forever` 설명과 운영 유닛 주석은 "WatchdogSec 초과 →
+   재시작 → OnFailure 가 알림"을 전제로 했다. 실측(systemd 249)에서는 `Restart=always` 로 자동 재시작되면 유닛이
+   failed 를 거치지 않아 OnFailure 가 불리지 않았다. 운영값(WatchdogSec=60, RestartSec=10)이면 약 70초 동안 매매 감시가
+   없어도, 보통 수 분 단위인 외부 dead-man 판정에 걸리지 않아 아무도 모른다. 실측에서 감시견 SIGKILL 은 2.3초 만에
+   재시작돼 dead-man(5초)도 울리지 않았다.
+   - 수정: `watchdog.py --notify-unit-stop UNIT` (`unit_stop_event()`): `SERVICE_RESULT` 가 success 가 아니면
+     `UNIT_STOPPED_ABNORMAL` 을 텔레그램(가능하면)·대체 웹훅으로 보낸다. `SERVICE_RESULT` 가 없으면 판정 불가로 보고 알린다.
+   - 운영 감시견 유닛과 시험 유닛에 `ExecStopPost=-… --notify-unit-stop %n` (자동 재시작 때도 매번 실행, `-` 로 알림
+     실패가 유닛 결과를 바꾸지 않게). 매매 유닛의 자동 재시작은 감시견 PROCESS_DOWN/RESTARTED 가 알리므로 그대로 뒀다.
+   - `alert@` 유닛·`DEPLOY_CHECKLIST.md` D6·`run_forever` 설명을 실측 결과로 고쳤다.
+2. **측정 결함: WatchdogSec 단계의 `Result`**. 첫 실행은 재시작이 끝난 뒤 `Result` 를 읽어 `success` 로 기록했고, 통과 조건이
+   '새 pid' 뿐이었다. 재시작 대기 동안 `Result` 를 0.1초 간격으로 관측해 `watchdog` 이 보여야 통과하도록 강화했다.
+3. **정리 누락 2건**. (a) apport 가 SIGABRT 코어로 `/var/crash/_usr_bin_python3.10.<uid>.crash` 를 남겼다(감시견 임시 설정 경로가
+   든 명령줄, 첫 실행에서 발견해 지움). `cleanup` 이 내 uid 소유이고 `ProcCmdline` 에 시험 임시 폴더 접두사가 든 보고서만
+   지우고, `check` 는 남아 있으면 실패한다. (b) `alert@` 인스턴스가 만든 `app-v29\x2ditem71\x2dtest\x2dalert.slice` 가 active 로
+   남았다. `cleanup` 이 서비스 정지 뒤 이 이름만 멈추고(접두사 외 유일한 허용 이름), 남은 유닛 검사에 포함했다.
+
+수정 뒤 `check` → `selftest`(새 `notify_unit_stop_watchdog`/`_success` 포함) → `run` 2회 모두 PASS(필수 단계 실패 0건).
+
+### 시험
+
+`python3 -X utf8 -m unittest discover -s v29live/tests -t .` → **180개 OK** (skipped=1). 새 시험(`test_item71_lab.py`):
+`unit_stop_event` 판정, `--notify-unit-stop` CLI(success 면 전송 0건, watchdog 이면 1건), 운영 감시견 유닛의 `ExecStopPost=-…`
+한 줄, 시험 유닛 렌더링 결과의 ExecStopPost, 슬라이스 외 다른 슬라이스·유닛 거부, 크래시 보고서 정리 대상 한정(다른 경로·
+다른 uid 제외). 기존 `cleanup` 시험은 `/var/crash` 를 읽지 않게 격리했다.
+
+### 정리 확인 (lab.py 와 별개로 직접 확인)
+매 실행 뒤 `cleanup.ok` 가 clean 이었고, 마지막 실행 뒤 직접 확인한 결과: 사용자 유닛 폴더의 `*item71*` 파일 0,
+`systemctl --user list-units --all '*item71*'` 0(슬라이스 포함), `list-unit-files` 0, failed 사용자 유닛 0,
+`/tmp/v29-item71*` 0, `/var/crash` 0, 관련 프로세스(`v29live.watchdog`·`lab.py`) 0, python 리슨 포트 0.
+기존 사용자 유닛 `claude-rc.service` 는 시작 전과 같이 inactive. 결과 폴더(`~/v29-item71-lab-results/<시각>/`,
+results.json·summary.md·received.jsonl)는 남겼고 저장소에는 넣지 않았다.
+
+### 실행하지 않은 것
+- **사람 수신 확인**: 수신 코드는 프로그램이 읽었다(`--receipt auto`). 사람이 수신 기록을 직접 보고 코드를 입력하는 절차는
+  미실행. 실제 외부 웹훅·텔레그램 수신도 미실행(이 도구는 loopback 만 쓴다).
+- **시스템 매니저(`/etc/systemd/system`)**: 사용자 매니저로만 쟀다. OnFailure·ExecStopPost·WatchdogSec 가 시스템 유닛에서도
+  같은지는 미측정(같은 systemd 249 코드). 운영 유닛의 `User=`·`ProtectSystem=`·`PrivateTmp=` 아래에서 `--notify-unit-stop` 이
+  설정을 읽고 웹훅을 보내는지도 미측정.
+- **운영 시간값**: WatchdogSec=6·RestartSec=2·dead-man 5초로 줄여 쟀다. 운영값(60·10·외부 서비스 수 분)은 미측정.
+- 서버 전원 차단·재부팅(dead-man 의 본래 대상)은 금지라 감시견 stop 으로 흉내 냈다.
+- 실제 키움 주문 수명주기: 모의 자격증명이 없어 미검증.
