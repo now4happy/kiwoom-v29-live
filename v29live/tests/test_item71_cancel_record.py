@@ -173,6 +173,64 @@ class TestCancelRecordFailureUnderDbLock(_Item71):
         self.assert_clean_invariants(runner, fake)
 
 
+class TestInMemoryStateWhileDbWritesFail(_Item71):
+    """교차 검증 보강: DB 쓰기가 계속 실패하는 동안(잠금이 busy timeout 여러 번보다 길게) 메모리 상태만으로
+    HALT·신규 주문 차단과 '취소 응답 불명'이 유지되는지. 잠금 대신 해당 쓰기만 sqlite3.OperationalError 로 실패시킨다."""
+
+    def test_halt_blocks_new_orders_when_halt_db_write_fails(self):
+        # 대조: HALT 가 없으면 첫 tick 에서 주문이 나간다.
+        control, cfake, _, _, _ = self.open_runner(risk=RISK)
+        control.tick()
+        self.assertEqual(len(cfake.sent_orders()), 1)
+
+        runner, fake, clock, directory, _ = self.open_runner(risk=RISK)
+        orig_put = runner.store.put
+
+        def put_fails_for_halts(key, value):
+            if key == "halts":
+                raise sqlite3.OperationalError("database is locked")
+            return orig_put(key, value)
+
+        with patch.object(runner.store, "put", side_effect=put_fails_for_halts):
+            runner.halt(CODE, "lab: halt write fails")          # 예외 없이 메모리 차단
+            self.assertIn(CODE, runner.halts())
+            self.assertNotIn(CODE, runner.store.get("halts", {}))
+            runner.tick()
+            self.advance_tick(runner, clock, seconds=60)
+            self.assertEqual(len(fake.sent_orders()), 0, "new order sent while HALT only in memory")
+        runner.watch_orders(force=True)                          # 쓰기가 다시 되면 DB 에 기록
+        self.assertIn(CODE, runner.store.get("halts", {}))
+        self.assertEqual(runner._unpersisted_halts, {})
+
+    def test_cancel_unknown_kept_in_memory_while_record_keeps_failing(self):
+        runner, fake, clock, directory, _ = self.open_runner(risk=RISK)
+        fake.fill_policy = no_fill
+        runner.tick()
+        oid = runner.link(CODE)
+        orig_cancel = runner.client.cancel
+
+        def cancel_unknown(code, ord_no):
+            fake.timeout_before_cancel = True
+            try:
+                return orig_cancel(code, ord_no)
+            finally:
+                fake.timeout_before_cancel = False
+
+        clock.set(clock() + timedelta(seconds=60))
+        fail = sqlite3.OperationalError("database is locked")
+        with patch.object(runner.client, "cancel", side_effect=cancel_unknown), \
+                patch.object(runner.store, "record_cancel_response", side_effect=fail):
+            runner.watch_orders()
+            self.assertIn(CODE, runner.halts())
+            self.assertEqual(runner.broker._cancel_resp[oid][0], "UNKNOWN")
+            # 다음 대조에서도 기록은 계속 실패한다: 메모리의 '응답 불명'으로 즉시 HALT 판정을 유지해야 한다.
+            res = runner.broker.settle(oid, runner.watcher._own_qty_fn(CODE), increment_checks=False)
+            self.assertEqual(res[0], "halt", res)
+            self.assertIn("취소 응답 불명", res[1])
+        self.assertEqual(self.cancel_count(fake), 1)
+        self.assertEqual(len(fake.sent_orders()), 1)
+
+
 class TestCancelRecordLostByProcessExit(_Item71):
     """취소 응답을 받은 직후, 결과를 기록하기 전에 프로세스가 죽는다 (= 기록 실패 뒤 종료와 같은 디스크 상태)."""
 
