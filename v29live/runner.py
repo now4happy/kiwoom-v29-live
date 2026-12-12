@@ -8,6 +8,7 @@
 import json
 import logging
 import os
+import sqlite3
 import tempfile
 import threading
 import time
@@ -99,7 +100,10 @@ class Runner:
         getattr(log_, level)(msg)
         at = self.now().isoformat(timespec="seconds")
         if level in ("warning", "error"):
-            self.store.event(at, code, level, msg)
+            try:
+                self.store.event(at, code, level, msg)
+            except sqlite3.Error as e:      # DB 잠금(busy timeout 초과) 등: 이벤트 행은 포기하고 알림은 계속 낸다
+                log_.error("event 기록 실패(DB): %s: %s", type(e).__name__, e)
         if notify or (notify is None and level == "error"):
             key = dedup_key or msg[:80]
             t = self.now().timestamp()

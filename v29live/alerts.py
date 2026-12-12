@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 import urllib.request
@@ -144,6 +145,10 @@ class AlertDispatcher:
         # 알림 스레드가 죽어도 아웃박스에만 쌓고, 감시견이 alerts.alive=False 로 감지한다.
         self.async_mode = False
         self.sync_fallback_refused = 0
+        # DB 잠금 등으로 아웃박스에 적재하지 못한 알림. 알림 스레드(또는 flush)가 DB 가 풀리면 다시 적재한다.
+        self._mem_lock = threading.Lock()
+        self._mem_pending = []
+        self._persist_lock = threading.Lock()
 
     def _has_external_fallback(self):
         return bool(self.fallback_webhook or self.fallback_sink)
@@ -203,6 +208,12 @@ class AlertDispatcher:
                 self.flush()
             except Exception as e:
                 alert_log_.warning("alert worker flush error: %s: %s", type(e).__name__, e)
+            with self._mem_lock:
+                has_mem = bool(self._mem_pending)
+            if has_mem:
+                self._wake.wait(min(interval, 1.0))
+                self._wake.clear()
+                continue
             self._wake.wait(interval)
             self._wake.clear()
 
@@ -215,6 +226,7 @@ class AlertDispatcher:
             "at": self._last_loop_at,
             "epoch": self._last_loop_epoch,
             "pending_count": st["pending_count"],
+            "unpersisted_count": self.unpersisted_count(),
             "consecutive_failures": int(st.get("consecutive_failures") or 0),
             "last_delivered_at": st.get("last_delivered_at"),
             "last_error": st.get("last_error"),
@@ -225,11 +237,44 @@ class AlertDispatcher:
         }
 
     # ---------- 적재 / 전달 ----------
+    def unpersisted_count(self):
+        with self._mem_lock:
+            return len(self._mem_pending)
+
+    def _add_alert(self, at, code, level, msg, dedup_key=None, critical=False, keyboard=False):
+        """아웃박스 적재. DB 가 잠겨 실패하면 메모리에 두고 None 을 돌려준다 (호출자에게 예외를 넘기지 않음)."""
+        try:
+            self._persist_mem_pending()
+            return self.s.add_alert(at, code, level, msg, dedup_key=dedup_key, critical=critical, keyboard=keyboard)
+        except sqlite3.Error as e:
+            with self._mem_lock:
+                self._mem_pending.append(dict(at=at, code=code, level=level, msg=msg, dedup_key=dedup_key,
+                                              critical=critical, keyboard=keyboard))
+            alert_log_.error("alert outbox write failed (%s: %s): kept in memory for retry: %s",
+                             type(e).__name__, e, str(msg).replace("\n", " | ")[:200])
+            return None
+
+    def _persist_mem_pending(self):
+        """메모리에 남은 알림을 순서대로 아웃박스에 적재한다. DB 오류는 호출자에게 넘긴다 (남은 것은 유지)."""
+        with self._mem_lock:
+            if not self._mem_pending:
+                return
+        with self._persist_lock:            # 두 스레드가 같은 항목을 두 번 적재하지 않게 한다
+            while True:
+                with self._mem_lock:
+                    if not self._mem_pending:
+                        return
+                    item = self._mem_pending[0]
+                self.s.add_alert(item["at"], item["code"], item["level"], item["msg"], dedup_key=item["dedup_key"],
+                                 critical=item["critical"], keyboard=item["keyboard"])
+                with self._mem_lock:
+                    self._mem_pending.pop(0)
+
     def enqueue(self, level, msg, code=None, critical=False, dedup_key=None, keyboard=False):
         """Non-blocking outbox enqueue; wakes alert thread without waiting on HTTP I/O."""
         now = self.now()
         at = now.isoformat(timespec="seconds")
-        aid = self.s.add_alert(
+        aid = self._add_alert(
             at, code, level, msg, dedup_key=dedup_key, critical=critical, keyboard=keyboard
         )
         self._wake.set()
@@ -255,9 +300,11 @@ class AlertDispatcher:
     def dispatch(self, level, msg, code=None, critical=False, dedup_key=None, keyboard=False):
         now = self.now()
         at = now.isoformat(timespec="seconds")
-        aid = self.s.add_alert(
+        aid = self._add_alert(
             at, code, level, msg, dedup_key=dedup_key, critical=critical, keyboard=keyboard
         )
+        if aid is None:
+            return False
         with self._deliver_lock:
             row = self.s.get_alert(aid)
             if not row or row["status"] == "SENT":
@@ -265,6 +312,11 @@ class AlertDispatcher:
             return self._deliver(row, critical=critical, keyboard=keyboard, now=now)
 
     def flush(self, now=None, limit=10):
+        try:
+            self._persist_mem_pending()
+        except sqlite3.Error as e:
+            alert_log_.warning("alert outbox still unavailable (%s: %s): %d alert(s) kept in memory",
+                               type(e).__name__, e, self.unpersisted_count())
         with self._deliver_lock:
             now_dt = now or self.now()
             now_iso = now_dt.isoformat(timespec="seconds")

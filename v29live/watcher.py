@@ -1,5 +1,6 @@
 """시세 폴링(minute_bars)·텔레그램과 독립적인 미정리 주문·취소 감시기 (전용 스레드·종목별 잠금)."""
 from concurrent.futures import ThreadPoolExecutor
+import logging
 import threading
 import time
 
@@ -34,6 +35,13 @@ class CancelWatcher:
         self._last_loop_epoch = None
         self._last_loop_at = None
         self._loop_seq = 0
+
+    def _safe_log(self, level, msg, code=None):
+        """오류 처리 중의 기록이 또 실패해도(DB 잠금 등) 감시 스레드·작업자가 죽지 않게 한다."""
+        try:
+            self.log(level, msg, code)
+        except Exception as e:
+            logging.getLogger("v29live").error("watcher log failed: %s: %s | %s", type(e).__name__, e, msg)
 
     def _code_lock(self, code):
         return self._lock_for_code(code) if self._lock_for_code is not None else self._lock
@@ -99,7 +107,7 @@ class CancelWatcher:
                 try:
                     self._dispatch_background_cycle()
                 except Exception as e:
-                    self.log("warning", "독립 감시기 주기 오류: %s: %s" % (type(e).__name__, e))
+                    self._safe_log("warning", "독립 감시기 주기 오류: %s: %s" % (type(e).__name__, e))
             self._wake.wait(step_s)
             self._wake.clear()
 
@@ -154,7 +162,7 @@ class CancelWatcher:
             try:
                 fn(*args)
             except Exception as e:
-                self.log("warning", "%s 독립 감시 작업 오류: %s: %s" % (code, type(e).__name__, e), code)
+                self._safe_log("warning", "%s 독립 감시 작업 오류: %s: %s" % (code, type(e).__name__, e), code)
             finally:
                 with self._inflight_lock:
                     self._in_flight.pop(key, None)
