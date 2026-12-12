@@ -513,3 +513,97 @@ python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
 - `engine_v29.py` SHA-256 `B8397FECC0952AC7BE36E3CCA4ADFFE98AC489D06C7F5A56BEF02D341A4AD6B3` 무변경, 실전·모의 주문 0건.
 
 
+
+## 교착·지연 시험 보강 (2026-12-12, item 70 할 일 3)
+
+범위: 구현 커밋 `816b8f9` 위에 교착·지연 시험 `v29live/tests/test_item70_deadlock.py`(6건)를 추가했다. 시험이 찾은 결함 2건은 별도 커밋 `8201399`로 고쳤다.
+- 실전·모의 주문 0건. 실제 키움·텔레그램·외부 네트워크 호출 0건. 가짜 키움(`FakeKiwoom`), 임시 SQLite, `127.0.0.1` 소켓만 썼다.
+- systemd 설치·시작, 서버 적용, 원장·기록장 원본 접근, 키 파일 읽기, push는 하지 않았다.
+
+### 1. 운영 설정값 시험과 단축 시간값 시험의 구분
+
+| 구분 | 파일 | 시간 설정 |
+|---|---|---|
+| 단축 시간값 (item 69·70 기존) | `test_independent_monitoring.py`, `test_item70.py` | `watch_interval_s=0.15`, `order_cancel_after_s=1.0` 등으로 줄인 값. 텔레그램·키움 지연은 `Event` 대기로 흉내 냈다. |
+| **운영 설정값 (이번)** | `test_item70_deadlock.py` | `config.DEFAULTS` 그대로 썼고, 시험 안에서 같은지 확인한다(`assertEqual`). 값은 아래와 같다. |
+
+운영 설정값 시험에 쓴 값:
+- 감시·주문 기한: `watch_interval_s=15`, `order_cancel_after_s=180`, `cancel_wait_timeout_s=180`, `query_failure_alert_s=60`, `alert_retry_interval_s=30`
+- 생존 신호: `heartbeat_interval_s=5`, `heartbeat_stale_s=30`
+- 키움 연결: `timeout_s=10`, `query_retries=3`(재시도 대기는 실제 sleep), `call_gap_s=0.4`
+- DB: `db_synchronous=FULL`, SQLite busy timeout 10초(`store.py` 고정값)
+- 전송 timeout: 텔레그램 10초, 대체 웹훅 5초
+
+실행 방식:
+- 시계는 실제 경과 시간으로 흐른다. 180초 기한은 시계를 181초 앞으로 옮겨 도달시켰다. 시간 설정값 자체는 바꾸지 않았다.
+- 네트워크 지연은 `127.0.0.1` 의 무응답 소켓(Blackhole)으로 만들었다. 연결은 받지만 응답하지 않으므로, 실제 urllib 요청이 운영 timeout 만큼 막힌 뒤 `TimeoutError` 가 난다. 측정한 지연은 텔레그램 10.01초, 키움 주문 10.00~10.01초였다.
+- DB 잠금은 별도 프로세스가 같은 DB 파일에 `BEGIN IMMEDIATE` 를 잡고 버티는 방식이다(운영 중 sqlite3 셸·백업 도구 흉내).
+- 준비 단계(종목별 최초 주문 접수)만 `call_gap=0` 으로 돌렸다. 측정 구간은 운영값 0.4초다.
+
+### 2. 추가한 시험과 결과 (HEAD `8201399` + 시험, Python 3.10.12)
+
+| 시험 | 장애 | 확인 | 실측 |
+|---|---|---|---|
+| `test_lock_shorter_than_busy_timeout_delays_but_loses_nothing` | 다른 프로세스가 6초 잠금 (busy 10초보다 짧음) | `runner.log` 가 예외 없이 끝남. 이벤트 행 기록, 메모리 보관 0건, 알림 전달, 취소 1회, 스레드 4개 생존, heartbeat 간격 30초 미만 | log 6.05초 대기. 취소는 기한 후 6.06초(잠금 해제 직후). 알림은 해제 후 0.002초. heartbeat 최대 간격 6.08초 |
+| `test_lock_longer_than_two_busy_timeouts_does_not_kill_watcher` | 24초 잠금 (busy 2회 초과). 감시기 주 루프가 잠금 중에 쓰기를 한다 | 감시 스레드 생존. 해제 뒤 취소 1회, 주문 `DONE`, 중복 0 | 해제 후 0.07초에 취소. heartbeat·감시 루프 최대 간격 20.0초(잠금 중 정지. 한도 30초보다 짧음) |
+| `test_lock_longer_than_busy_timeout_does_not_lose_alert` | 24초 잠금 중 다른 스레드가 `runner.log(..., notify=True)` 호출 | 예외 없음. 알림이 메모리에 보관된 뒤(해제 시점 1건) 해제 후 아웃박스 적재, 텔레그램 전달 | log 20.04초 대기(이벤트 10초 + 아웃박스 10초). 해제 후 0.06초에 전달 |
+| `test_quote_pool_saturated_by_stalled_quotes_does_not_delay_watcher` | 종목 9개. 시세 작업자 8개를 모두 `ka10080` 실제 지연(10초 x 3회 + 대기 1·2·3초)으로 채움 | 9종목 취소가 15초 안에 끝남. 감시 루프 간격 2초 미만, heartbeat 간격 7초 미만, 알림 적재 0.5초 미만 | 취소는 기한 후 0.02~4.12초(운영 call_gap 0.4초로 직렬). heartbeat 최대 5.0초, 감시 루프 최대 0.50초 |
+| `test_watcher_pool_saturated_by_stalled_cancels_is_bounded` | 종목 17개. 감시 작업자 16개를 `kt10003` 실제 지연(10초, 재전송 없음)으로 채움 | 정상 종목 취소가 60초(`query_failure_alert_s`) 안에 끝남. 막힌 16건은 1회씩만 전송되고 HALT. 감시 루프·heartbeat 정상 | 정상 종목 취소는 기한 후 11.74초(작업자 1개가 timeout 으로 풀린 뒤). 지연 10.00~10.01초 |
+| `test_stalled_telegram_webhook_and_quotes_do_not_block_watcher_heartbeat_or_callers` | 텔레그램(`sendMessage`·`getUpdates`)·대체 웹훅·A 종목 시세를 실제 지연. A 는 재시작 대조 불일치 HALT, 감시견 상태 파일 없음 | 17초 관찰 구간 동안 모든 알림 호출(감시기·heartbeat 스레드)이 0.5초 안에 돌아옴(끝나지 않은 호출 포함). `sendMessage` 는 `v29-alerts` 스레드에서만 호출됨. B 취소 3초 미만. 감시 루프 간격 2초 미만, heartbeat 간격 7초 미만 | 텔레그램 지연 10.01초. B 취소는 기한 후 0.80초. 알림 적재 최대 0.006초. heartbeat 최대 5.0초, 감시 루프 최대 0.55초 |
+
+### 3. 시험이 찾은 결함 (`816b8f9` 에서 재현, `8201399` 에서 수정)
+
+- **D1. 감시 스레드 정지.** 다른 프로세스가 DB 쓰기 잠금을 busy timeout(10초) 2회보다 오래 잡으면 `v29-watcher` 스레드가 죽는다.
+  - 경로: 감시기 주기의 쓰기(`watch_deadline_at`)가 `OperationalError` 로 실패한다. `CancelWatcher._run_loop` 의 except 에서 `self.log("warning")` 를 부르는데, 그 안의 `store.event` 쓰기도 실패한다. 이 예외가 루프 밖으로 나가 스레드가 끝난다.
+  - 결과: 잠금이 풀린 뒤에도 기한이 지난 주문의 취소가 영영 나가지 않았다(시험: `watcher thread died`, `cancel not sent within 20s`).
+- **D2. 알림 유실.** 잠금이 busy timeout 보다 길면 다른 스레드의 `runner.log(..., notify=True)` 가 `OperationalError` 를 호출자에게 던진다. 알림은 아웃박스에 들어가지 않고 사라진다(시험: `runner.log raised`, `alert ... was lost`).
+- 수정(`8201399`, 3개 파일):
+  - `runner.log`: 이벤트 행 기록을 최선 노력으로 바꿨다. 실패하면 파이썬 로그만 남기고 알림은 계속 낸다.
+  - `AlertDispatcher`: 아웃박스 적재에 실패하면 메모리에 보관한다. DB 가 풀리면 `flush`·알림 스레드가 순서대로 적재한다. 보관 건수는 heartbeat `alerts.unpersisted_count` 로 내보낸다.
+  - `dispatch` 는 예외 대신 False 를 돌려준다.
+  - `CancelWatcher` 의 오류 기록은 `_safe_log` 로 감쌌다.
+- 남는 성질(결함 아님): 잠금이 busy timeout 보다 길면 그동안 감시 루프·heartbeat 가 최대 약 20초까지 멈춘다. 모든 스레드가 프로세스 공용 `Store._lock` 과 SQLite 연결 하나를 같이 쓰기 때문이다. 잠금이 30초를 넘으면 감시견이 `PROCESS_HANG` 으로 잡는 것이 정상 경로다.
+
+### 4. 결함 주입 결과
+
+결함은 원본 파일을 고치지 않고 시험 프로세스 안에서만 함수를 바꿔 끼워 넣었다. 끝난 뒤 저장소에 남은 결함 코드는 없다(`git status` 깨끗함).
+
+| 주입한 결함 | 대상 시험 | 결과 | 실패 사유 |
+|---|---|---|---|
+| SQLite busy timeout 10초 → 1초 | 6초 잠금 | **실패** | event row lost although lock was shorter than busy timeout |
+| `runner.log` 이벤트 기록 보호 제거 + `_safe_log` 제거 | 24초 잠금·감시기 | **실패** | cancel not sent within 20s after long DB lock released |
+| `_safe_log` 만 제거 | 24초 잠금·감시기 | 통과 | `runner.log` 보호만으로 충분하다. `_safe_log` 는 이중 방어다 |
+| 아웃박스 실패 알림을 버림(메모리 보관 없음) | 24초 잠금·알림 | **실패** | alert raised during DB lock was lost |
+| 메모리 보관 알림을 다시 적재하지 않음 | 24초 잠금·알림 | **실패** | alert raised during DB lock was lost |
+| 수정 전 코드 `816b8f9` 그대로 | 24초 잠금·감시기 / 24초 잠금·알림 / 6초 잠금 | **실패 / 실패** / 통과 | D1 / D2 / 짧은 잠금에는 결함 없음 |
+| 감시기가 시세 작업자 풀을 같이 씀 | 시세 풀 포화 | **실패** | watcher cancels delayed while quote pool saturated |
+| 감시 작업자 16 → 1 | 감시 풀 포화 | **실패** | healthy symbol cancel starved beyond 60s |
+| `enqueue_or_dispatch` → `dispatch` (동기 전송) | 네트워크 지연 | **실패** | alert path blocked caller threads (synchronous send regression) |
+| `halt()` 가 호출 스레드에서 `tg.send` 직접 호출 | 네트워크 지연 | **실패** | sendMessage outside alert thread: `v29-watcher` |
+| heartbeat 스레드가 `alerts.dispatch` 동기 호출 | 네트워크 지연 | **실패** | heartbeat 간격 17.03초 > 7초 |
+| 주입 없음(대조군) | 네트워크 지연 | 통과 | |
+
+처음 작성한 시험에서 주입 3건을 못 잡은 것을 찾아 시험을 강화했다. 위 표는 강화한 뒤의 결과다.
+- 알림 유실 시험: 처음엔 12초 잠금이었다. 이 길이면 아웃박스 쓰기가 잠금 해제 뒤 성공해서 메모리 보관 경로를 지나지 않는다. 24초로 늘렸고, 해제 시점 보관 1건을 측정해 경로를 지났음을 확인했다.
+- 네트워크 지연 시험: 준비 단계의 시작 알림 지연 기록 때문에 관찰 구간이 4.8초로 짧아져 있었다. 텔레그램 10초 + 웹훅 5초 + 2초 = 17초 고정 구간으로 바꿨다.
+- 같은 시험: 아직 돌아오지 않은 알림 호출도 지연으로 센다.
+
+### 5. 실행 명령과 전체 결과 (GCP, Python 3.10.12)
+
+```bash
+python3 -X utf8 -m unittest -v v29live.tests.test_item70_deadlock
+# Ran 6 tests in 141.855s ... OK
+
+python3 -X utf8 -m unittest discover -s v29live/tests -t .
+# Ran 160 tests in 248.844s ... OK (skipped=1)   (기존 154 + 새 6)
+```
+
+### 6. 실행하지 못한 것
+
+- 실제 키움(모의·실전) 서버 지연, 실제 텔레그램 서버 지연: 루프백 무응답 소켓으로만 확인했다. 실제 인터넷 경로의 TLS 핸드셰이크 지연, 부분 응답, DNS 지연은 시험하지 않았다.
+- 텔레그램 롱폴링: `getUpdates` 는 운영 호출(`poll(0)`, timeout 10초) 그대로만 시험했다.
+- 운영 DB 크기·디스크 fsync 지연(`synchronous=FULL` 에서 느린 디스크): 임시 디렉터리의 작은 DB 로만 돌렸다.
+- 종목 17개 넘는 감시 풀 포화: 17개(작업자 16)에서만 측정했다. 작업자 상한 16을 넘는 종목 수에서는 막힌 작업 수만큼 timeout(10초) 단위로 대기가 늘어난다(설계상 상한, 운영 설정은 1종목).
+- 감시견(`watchdog.py`)이 이번 DB 잠금·포화 상황을 `PROCESS_HANG`·`WATCHER_HANG` 으로 실제 감지하는지는 운영값 시험에 넣지 않았다. 단축값 시험(item 69)에만 있다.
+- systemd 아래 실제 프로세스·재시작 상태의 교착 시험: 설치·시작이 금지라 하지 않았다.
+- Windows: DB 잠금 시험은 POSIX 전용이라 건너뛴다(`skipIf os.name == "nt"`). Windows 에서는 실행하지 않았다.
