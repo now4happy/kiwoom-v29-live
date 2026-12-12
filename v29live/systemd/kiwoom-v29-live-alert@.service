@@ -1,0 +1,17 @@
+# OnFailure 알림 유닛 (예시 파일, 설치는 사람이). %i = 실패한 유닛 이름.
+# 감시견·매매 유닛이 실패 상태가 되면 systemd 가 이 유닛을 한 번 실행해 텔레그램(가능하면)과 대체 웹훅으로 알린다.
+# 주의: Restart= 로 자동 재시작되는 실패에서도 OnFailure 가 불리는지는 systemd 버전에 따라 다르다 (미검증, 설치 때 확인).
+#       그래서 dead-man ping(risk.watchdog_ping_url)을 함께 쓴다.
+[Unit]
+Description=kiwoom v29 live unit failure alert (%i)
+
+[Service]
+Type=oneshot
+User=CHANGE_ME_USER
+WorkingDirectory=/opt/kiwoom-v29-live
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -X utf8 -m v29live.watchdog --config /etc/kiwoom-v29-live/config.json --notify-unit-failure %i
+TimeoutStartSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full

@@ -1,10 +1,15 @@
 # 예시 유닛 파일. 경로·사용자는 서버에 맞게 바꾼다(업데이터는 이 파일을 만들거나 바꾸지 않는다).
 # 설치(사람이): sudo cp kiwoom-v29-live.service /etc/systemd/system/ && sudo systemctl daemon-reload
 #              sudo systemctl enable --now kiwoom-v29-live
+# 감시견 유닛(kiwoom-v29-live-watchdog.service)과 알림 유닛(kiwoom-v29-live-alert@.service)도 함께 설치한다.
+# 실전(mode=real)은 risk.alert_fallback_webhook 이 비어 있으면 시작을 거부한다 (종료 코드 2, 재시작 안 함).
 [Unit]
 Description=kiwoom v29 live trader (475050 etc.)
 After=network-online.target
 Wants=network-online.target
+# 재시작 한도를 넘겨 실패 상태가 되면 알린다. 감시견은 별도 유닛(kiwoom-v29-live-watchdog.service)이며
+# 이 유닛과 묶지 않는다 (서로의 정지·재시작이 다른 쪽을 끌어내리지 않게).
+OnFailure=kiwoom-v29-live-alert@%n.service
 
 [Service]
 Type=simple

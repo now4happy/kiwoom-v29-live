@@ -3,14 +3,17 @@ import argparse
 import json
 import logging
 import os
+import secrets
+import socket
 import sqlite3
 import sys
 import tempfile
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from . import config as C
-from .alerts import deliver_fallback_channels
+from .alerts import deliver_fallback_channels, post_webhook
 from .store import OPEN_STATES
 from .telegram_bot import Telegram
 
@@ -92,6 +95,72 @@ def _default_lock_held(lock_path):
                 pass
 
 
+def sd_notify(message, env=None):
+    """systemd Type=notify / WatchdogSec 용 최소 구현 (외부 의존성 없음). 소켓이 없으면 False."""
+    env = os.environ if env is None else env
+    addr = env.get("NOTIFY_SOCKET")
+    if not addr or os.name == "nt":
+        return False
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.settimeout(1.0)
+        sock.connect(addr)
+        sock.sendall(message.encode("utf-8"))
+        return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            sock.close()
+
+
+def http_ping(url, timeout=5):
+    """dead-man 스위치 ping (healthchecks 류). 2xx 면 None, 아니면 오류 문자열."""
+    try:
+        req = urllib.request.Request(url, data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            resp.read(1024)
+            return None if 200 <= status < 300 else "ping:HTTP%s" % status
+    except Exception as e:
+        return "ping:%s" % type(e).__name__
+
+
+def _read_json(path):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _atomic_write_json(path, data):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".wd-", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+PROCESS_KEYS = ("PROCESS_DOWN", "PROCESS_HANG")
+WATCHDOG_OWN_KEYS = ("FALLBACK_OUTAGE", "DEADMAN_PING_FAIL")
+RECOVERY_DISCLAIMER = "이 알림은 프로세스 재가동이나 주문 정합성을 확정하지 않습니다"
+
+
 class Watchdog:
     """매매 프로세스와 독립된 외부 프로세스/모듈로 생존·멈춤·조회장애·알림장애를 감시한다."""
 
@@ -106,6 +175,10 @@ class Watchdog:
         lock_held_fn=None,
         state_path=None,
         sleep=time.sleep,
+        ping_transport=None,
+        lock_authoritative=None,
+        notify_fn=None,
+        recover_confirm_checks=2,
     ):
         self.cfg = cfg
         self.now = now or (lambda: datetime.now(KST))
@@ -113,9 +186,18 @@ class Watchdog:
         self.heartbeat_path = C.resolve_heartbeat_path(cfg)
         self.lock_path = os.path.abspath(str(cfg["lock_path"]))
         self.db_path = os.path.abspath(str(cfg["db_path"]))
-        self.state_path = state_path or (self.heartbeat_path + ".watchdog.json")
+        self.state_path = state_path or C.resolve_watchdog_state_path(cfg)
+        self.receipt_path = C.resolve_fallback_receipt_path(cfg)
         self._pid_alive_fn = pid_alive_fn or _default_pid_alive
         self._lock_held_fn = lock_held_fn or (lambda: _default_lock_held(self.lock_path))
+        # flock 은 SIGKILL 때 커널이 풀어 준다: 락 파일이 있으면 '락 보유'가 실행 여부의 기준이다.
+        # pid 생존만 보면 재사용된 pid 를 살아 있는 매매 프로세스로 오판할 수 있다.
+        if lock_authoritative is None:
+            lock_authoritative = (lock_held_fn is not None) or os.name != "nt"
+        self.lock_authoritative = bool(lock_authoritative)
+        self.ping_transport = ping_transport
+        self.notify_fn = notify_fn or sd_notify
+        self.recover_confirm_checks = max(1, int(recover_confirm_checks))
         self.fallback_transport = fallback_transport
         self.fallback_sink = fallback_sink
 
@@ -130,7 +212,15 @@ class Watchdog:
         self.cooldown_s = float(r.get("watchdog_alert_cooldown_s", 120))
         self.fallback_webhook = str(r.get("alert_fallback_webhook") or "").strip()
         self.fallback_log_path = str(r.get("alert_fallback_log_path") or "").strip()
-        prefix = "" if cfg["mode"] == "real" else "[%s] " % cfg["mode"].upper()
+        self.ping_url = str(r.get("watchdog_ping_url") or "").strip()
+        self.ping_interval_s = float(r.get("watchdog_ping_interval_s", 60))
+        self.probe_interval_s = float(r.get("fallback_probe_interval_s", 21600))
+        self.receipt_max_age_h = float(r.get("fallback_receipt_max_age_h", 168))
+        # 새 프로세스가 아직 heartbeat 를 쓰기 전(시작 대조 조회 중)에 PROCESS_HANG 으로 오판하지 않는 유예.
+        self.start_grace_s = max(self.heartbeat_stale_s, 120.0)
+        # 알림 스레드는 HTTP 대기(텔레그램 10초 + 웹훅 5초 × 여러 건) 동안 beat 를 못 쓴다.
+        self.alert_stale_s = max(self.watch_stale_s, 180.0)
+        prefix ="" if cfg["mode"] == "real" else "[%s] " % cfg["mode"].upper()
         self.tg = Telegram(
             cfg["telegram"],
             None,
@@ -141,37 +231,165 @@ class Watchdog:
         )
         self._state = self._load_state()
 
+    @staticmethod
+    def _empty_state():
+        return {
+            "active": {},
+            "last_notified": {},
+            "clearing": {},
+            "run": None,
+            "run_end": None,
+            "watchdog": {},
+            "ping": {},
+            "fallback_probe": {},
+        }
+
     def _load_state(self):
-        if not self.state_path or not os.path.exists(self.state_path):
-            return {"active": {}, "last_notified": {}}
-        try:
-            with open(self.state_path, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return {
-                    "active": dict(data.get("active") or {}),
-                    "last_notified": dict(data.get("last_notified") or {}),
-                }
-        except (OSError, ValueError):
-            pass
-        return {"active": {}, "last_notified": {}}
+        state = self._empty_state()
+        data = _read_json(self.state_path)
+        if data:
+            for k in ("active", "last_notified", "clearing", "watchdog", "ping", "fallback_probe"):
+                state[k] = dict(data.get(k) or {})
+            state["run"] = data.get("run") if isinstance(data.get("run"), dict) else None
+            state["run_end"] = data.get("run_end")
+        return state
 
     def _save_state(self):
         if not self.state_path:
             return
-        parent = os.path.dirname(os.path.abspath(self.state_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".wd-", dir=parent or ".")
+        _atomic_write_json(self.state_path, self._state)
+
+    # ---------- 감시견 자신의 생존 신호 ----------
+    def _beat_self(self, now_dt):
+        wd = self._state.setdefault("watchdog", {})
+        wd["pid"] = os.getpid()
+        wd["at"] = now_dt.isoformat(timespec="seconds")
+        wd["epoch"] = now_dt.timestamp()
+        wd["seq"] = int(wd.get("seq") or 0) + 1
+
+    def _maybe_ping(self, now_dt):
+        """dead-man 스위치: 감시견이 정상 주기를 돌 때만 외부로 ping. 끊기면 외부 서비스가 사람에게 알린다."""
+        if not self.ping_url:
+            return None
+        st = self._state.setdefault("ping", {})
+        last = st.get("last_attempt_epoch")
+        now_epoch = now_dt.timestamp()
+        if last is not None and (now_epoch - float(last)) < self.ping_interval_s:
+            return None
+        st["last_attempt_epoch"] = now_epoch
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-                json.dump(self._state, f, ensure_ascii=False, indent=2)
-                f.write("\n")
-            os.replace(tmp, self.state_path)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            raise
+            err = self.ping_transport(self.ping_url) if self.ping_transport else http_ping(self.ping_url)
+        except Exception as e:
+            err = "ping:%s" % type(e).__name__
+        if err:
+            st["consecutive_failures"] = int(st.get("consecutive_failures") or 0) + 1
+            st["last_error"] = str(err)
+        else:
+            st["consecutive_failures"] = 0
+            st["last_error"] = None
+            st["last_ok_at"] = now_dt.isoformat(timespec="seconds")
+        return err
+
+    def _maybe_probe_fallback(self, now_dt, force=False):
+        """대체 웹훅이 실제로 받는지 주기 점검. 실패가 이어지면 FALLBACK_OUTAGE 로 (텔레그램으로) 알린다."""
+        if not self.fallback_webhook or (self.probe_interval_s <= 0 and not force):
+            return None
+        st = self._state.setdefault("fallback_probe", {})
+        last = st.get("last_attempt_epoch")
+        now_epoch = now_dt.timestamp()
+        if not force and last is not None and (now_epoch - float(last)) < self.probe_interval_s:
+            return None
+        st["last_attempt_epoch"] = now_epoch
+        payload = {
+            "at": now_dt.isoformat(timespec="seconds"),
+            "source": "watchdog",
+            "type": "probe",
+            "kind": "PROBE",
+            "level": "info",
+            "msg": "[WATCHDOG:PROBE] 대체 알림 경로 점검 (응답 불필요, 감시견 pid=%d)" % os.getpid(),
+            "escalated": False,
+        }
+        err = post_webhook(self.fallback_webhook, payload, transport=self.fallback_transport, timeout=5)
+        if err:
+            st["consecutive_failures"] = int(st.get("consecutive_failures") or 0) + 1
+            st["last_error"] = err
+        else:
+            st["consecutive_failures"] = 0
+            st["last_error"] = None
+            st["last_ok_at"] = payload["at"]
+            st["last_ok_epoch"] = now_epoch
+        return err
+
+    # ---------- 대체 알림 수신 확인 (사람이 확인) ----------
+    def fallback_receipt_status(self, now_dt=None):
+        now_dt = now_dt or self.now()
+        data = _read_json(self.receipt_path) or {}
+        confirmed = _parse_ts(data.get("confirmed_at"))
+        age_h = (now_dt - confirmed).total_seconds() / 3600.0 if confirmed else None
+        ok = bool(
+            self.fallback_webhook
+            and confirmed is not None
+            and data.get("webhook") == self.fallback_webhook
+            and (self.receipt_max_age_h <= 0 or age_h <= self.receipt_max_age_h)
+        )
+        if not self.fallback_webhook:
+            reason = "대체 웹훅 미설정"
+        elif confirmed is None:
+            reason = "수신 확인 기록 없음 (--fallback-test 후 받은 코드로 --fallback-confirm)"
+        elif data.get("webhook") != self.fallback_webhook:
+            reason = "수신 확인 뒤 웹훅 주소가 바뀜 (다시 확인 필요)"
+        elif not ok:
+            reason = "수신 확인이 %.0f시간 지남 (한도 %.0f시간)" % (age_h, self.receipt_max_age_h)
+        else:
+            reason = None
+        return {
+            "ok": ok,
+            "reason": reason,
+            "sent_at": data.get("sent_at"),
+            "confirmed_at": data.get("confirmed_at"),
+            "age_h": None if age_h is None else round(age_h, 1),
+        }
+
+    def send_fallback_test(self, now_dt=None):
+        """수신 시험용 코드가 든 메시지를 대체 웹훅으로 보낸다. 사람이 받은 코드를 --fallback-confirm 으로 넣어야 확인."""
+        now_dt = now_dt or self.now()
+        if not self.fallback_webhook:
+            return {"ok": False, "error": "risk.alert_fallback_webhook 미설정"}
+        nonce = secrets.token_hex(4).upper()
+        payload = {
+            "at": now_dt.isoformat(timespec="seconds"),
+            "source": "watchdog",
+            "type": "receipt_test",
+            "kind": "RECEIPT_TEST",
+            "level": "info",
+            "msg": "[WATCHDOG:RECEIPT_TEST] 대체 알림 수신 시험. 받으셨으면 서버에서 --fallback-confirm %s 를 실행하세요." % nonce,
+            "escalated": False,
+        }
+        err = post_webhook(self.fallback_webhook, payload, transport=self.fallback_transport, timeout=5)
+        prev = _read_json(self.receipt_path) or {}
+        rec = {
+            "webhook": self.fallback_webhook,
+            "nonce": nonce,
+            "sent_at": payload["at"],
+            "send_error": err,
+            "confirmed_at": prev.get("confirmed_at") if prev.get("webhook") == self.fallback_webhook else None,
+        }
+        _atomic_write_json(self.receipt_path, rec)
+        return {"ok": err is None, "error": err, "sent_at": rec["sent_at"], "nonce": nonce}
+
+    def confirm_fallback_receipt(self, nonce, now_dt=None):
+        now_dt = now_dt or self.now()
+        rec = _read_json(self.receipt_path) or {}
+        if not rec.get("nonce") or str(nonce).strip().upper() != rec["nonce"]:
+            return False, "수신 시험 코드가 맞지 않습니다 (최근 --fallback-test 의 코드를 넣으세요)"
+        if rec.get("send_error"):
+            return False, "마지막 수신 시험 전송이 실패했습니다: %s" % rec["send_error"]
+        if rec.get("webhook") != self.fallback_webhook:
+            return False, "수신 시험 뒤 웹훅 주소가 바뀌었습니다. 다시 --fallback-test 하세요"
+        rec["confirmed_at"] = now_dt.isoformat(timespec="seconds")
+        rec["nonce"] = None
+        _atomic_write_json(self.receipt_path, rec)
+        return True, "대체 알림 수신 확인 기록: %s" % rec["confirmed_at"]
 
     def _read_heartbeat(self):
         if not os.path.exists(self.heartbeat_path):
@@ -257,11 +475,37 @@ class Watchdog:
 
         hb, hb_err = self._read_heartbeat()
         db = self._inspect_db(now_dt)
-        pid = (hb.get("pid") if hb else None) or self._read_lock_pid()
-        lock_held = self._lock_held_fn()
-        pid_alive = self._pid_alive_fn(pid) if pid is not None else False
-        running = bool(lock_held or pid_alive)
+        hb_pid = hb.get("pid") if hb else None
+        lock_pid = self._read_lock_pid()
+        lock_held = bool(self._lock_held_fn())
+        if lock_held:
+            running = True
+            pid = lock_pid or hb_pid
+        else:
+            pid = hb_pid or lock_pid
+            pid_alive = self._pid_alive_fn(pid) if pid is not None else False
+            # 락이 풀려 있으면 매매 프로세스는 없다 (flock 은 SIGKILL 때도 커널이 푼다).
+            # pid 만 살아 있는 것은 재사용된 pid 일 수 있으므로 실행 중으로 보지 않는다.
+            running = False if self.lock_authoritative else bool(pid_alive)
         clean_shutdown = bool(hb.get("clean_shutdown")) if hb else False
+
+        # 새 프로세스가 락을 잡았지만 heartbeat 가 아직 이전 프로세스 것이거나 '시작 중' 단계.
+        starting = False
+        if running and hb is not None and hb_err is None:
+            if lock_pid is not None and hb_pid is not None and int(lock_pid) != int(hb_pid):
+                starting = True
+            elif hb.get("phase") == "starting":
+                starting = True
+        elif running and hb is None and hb_err is None and lock_pid is not None:
+            starting = True
+        start_age_s = None
+        if starting:
+            try:
+                start_age_s = max(0.0, now_epoch - os.path.getmtime(self.lock_path))
+            except OSError:
+                start_age_s = None
+            if hb is not None and hb.get("phase") == "starting" and hb_pid == lock_pid and hb.get("epoch"):
+                start_age_s = max(0.0, now_epoch - float(hb["epoch"]))
 
         incidents = []
         process_hang = False
@@ -278,7 +522,18 @@ class Watchdog:
             })
 
         # 2) 프로세스 멈춤 / 교착 상태(hang/deadlock) 감지
-        if running:
+        if running and starting:
+            if start_age_s is not None and start_age_s > self.start_grace_s:
+                process_hang = True
+                incidents.append({
+                    "kind": "PROCESS_HANG",
+                    "key": "PROCESS_HANG",
+                    "severity": "critical",
+                    "msg": "v29 새 프로세스가 시작 단계에서 %.0f초째 진행 안 됨 (pid=%s, 유예 %.0f초)" % (
+                        start_age_s, pid or "-", self.start_grace_s
+                    ),
+                })
+        elif running:
             hb_epoch = hb.get("epoch") if hb else None
             if hb_epoch is None and hb and hb.get("at"):
                 dt = _parse_ts(hb["at"])
@@ -349,7 +604,8 @@ class Watchdog:
                     })
 
         # 3) 키움 조회 장애 및 시세 루프 정지 감지
-        q_loop = (hb or {}).get("quote_loop") or {}
+        # 시작 중이면 heartbeat 는 이전 프로세스 것이므로 시세 루프 판단에 쓰지 않는다.
+        q_loop = {} if starting else ((hb or {}).get("quote_loop") or {})
         q_errs = int(q_loop.get("errors") or 0)
         q_last_err = q_loop.get("last_error")
         q_ref = _parse_ts(q_loop.get("last_ok_at")) or _parse_ts((hb or {}).get("started_at"))
@@ -372,7 +628,7 @@ class Watchdog:
                 "severity": "error",
                 "msg": "키움 시세 조회 장애: 연속 %d회 실패 (%s)" % (q_errs, q_last_err or "unknown"),
             })
-        elif running and not process_hang and q_epoch is not None and (now_epoch - float(q_epoch)) > quote_hang_s:
+        elif running and not process_hang and not starting and q_epoch is not None and (now_epoch - float(q_epoch)) > quote_hang_s:
             incidents.append({
                 "kind": "QUOTE_LOOP_HANG",
                 "key": "QUOTE_LOOP_HANG",
@@ -399,8 +655,79 @@ class Watchdog:
                 ),
             })
 
+        # 5) 알림 스레드 정지 감지 (백그라운드 모드에서는 동기 전송으로 바꾸지 않으므로 반드시 감지해야 함)
+        if running and not process_hang and not starting and hb is not None:
+            al = hb.get("alerts") or {}
+            if al.get("async_mode"):
+                a_epoch = al.get("epoch")
+                a_lag = (now_epoch - float(a_epoch)) if a_epoch is not None else None
+                if al.get("alive") is False or (a_lag is not None and a_lag > self.alert_stale_s):
+                    incidents.append({
+                        "kind": "ALERT_WORKER_DOWN",
+                        "key": "ALERT_WORKER_DOWN",
+                        "severity": "critical",
+                        "msg": "알림 전송 스레드 정지 (alive=%s, 마지막 주기 %s초 전, 대기 알림 %s건). 알림이 쌓이기만 함" % (
+                            al.get("alive"), "-" if a_lag is None else "%.0f" % a_lag, al.get("pending_count", "-")
+                        ),
+                    })
+
+        # 6) 대체 알림 경로 중단 감지 (주기 점검 실패, 또는 실제 대체 전송 실패가 마지막 점검 성공보다 나중)
+        probe = self._state.get("fallback_probe") or {}
+        p_fail = int(probe.get("consecutive_failures") or 0)
+        fb_status = str(ast.get("last_fallback_status") or "")
+        fb_fail_at = _parse_ts(ast.get("last_failure_at"))
+        probe_ok_at = _parse_ts(probe.get("last_ok_at"))
+        alert_fb_failed = (
+            self.fallback_webhook
+            and fb_status.startswith("ERROR")
+            and fb_fail_at is not None
+            and (probe_ok_at is None or fb_fail_at > probe_ok_at)
+        )
+        if self.fallback_webhook and (p_fail > 0 or alert_fb_failed):
+            incidents.append({
+                "kind": "FALLBACK_OUTAGE",
+                "key": "FALLBACK_OUTAGE",
+                "severity": "error",
+                "msg": "대체 알림 웹훅 전달 실패 (점검 연속 %d회 실패: %s, 최근 대체 전송: %s)" % (
+                    p_fail, probe.get("last_error") or "-", fb_status or "-"
+                ),
+            })
+
+        # 7) 감시견 dead-man ping 실패 (감시견 중단을 외부에서 감지하는 경로가 끊김)
+        ping = self._state.get("ping") or {}
+        ping_fail = int(ping.get("consecutive_failures") or 0)
+        if self.ping_url and ping_fail >= self.escalate_count:
+            incidents.append({
+                "kind": "DEADMAN_PING_FAIL",
+                "key": "DEADMAN_PING_FAIL",
+                "severity": "error",
+                "msg": "감시견 외부 생존 ping 연속 %d회 실패 (%s): 외부 dead-man 감시가 감시견 중단으로 오인하거나 "
+                       "감시견 중단을 감지하지 못할 수 있음" % (ping_fail, ping.get("last_error") or "-"),
+            })
+
+        if running:
+            proc_state = "HUNG" if process_hang else ("STARTING" if starting else "RUNNING")
+        elif hb is None and db["open_orders"] == 0:
+            proc_state = "NOT_STARTED"
+        elif clean_shutdown:
+            proc_state = "STOPPED_CLEAN"
+        else:
+            proc_state = "DOWN"
+        identity_pid = pid if running else hb_pid
+        receipt = self.fallback_receipt_status(now_dt)
+
         return {
             "at": now_iso,
+            "process": {
+                "state": proc_state,
+                "pid": identity_pid,
+                "started_at": None if starting else (hb or {}).get("started_at"),
+                "start_age_s": start_age_s,
+            },
+            "fallback_receipt": receipt,
+            "deploy_warnings": C.watchdog_warnings(self.cfg) + (
+                [] if receipt["ok"] else ["대체 알림 수신 확인 안 됨: %s" % receipt["reason"]]
+            ),
             "running": running,
             "pid": pid,
             "clean_shutdown": clean_shutdown,
@@ -474,18 +801,82 @@ class Watchdog:
             "error": ",".join(errors) if errors else tg_err,
         }
 
-    def check_once(self, now=None):
+    def _identity(self, proc):
+        return {"pid": proc.get("pid"), "started_at": proc.get("started_at")}
+
+    def _track_lifecycle(self, report):
+        """매매 프로세스의 실행 단위를 추적해 시작·재시작·정상 종료·중단을 구분한다.
+
+        반환: (lifecycle_event or None, restarted_bool)
+        - PROCESS_RESTARTED: 같은 실행이 정상 종료 기록 없이 다른 pid/시작 시각으로 바뀜 (SIGKILL·충돌 뒤 재가동 포함,
+          폴링 사이에 중단과 재시작이 모두 지나간 경우 포함). 주문 정합성은 확정하지 않는다.
+        - PROCESS_STARTED: 정상 종료 뒤(또는 처음) 새로 시작.
+        - PROCESS_STOPPED: clean_shutdown 기록과 함께 종료.
+        """
+        proc = report["process"]
+        st = proc["state"]
+        run = self._state.get("run")
+        event = None
+        restarted = False
+        if st in ("RUNNING", "HUNG"):
+            ident = self._identity(proc)
+            if run is None:
+                self._state["run"] = ident
+                self._state["run_end"] = None
+            elif ident != {"pid": run.get("pid"), "started_at": run.get("started_at")}:
+                prev_end = self._state.get("run_end")
+                self._state["run"] = ident
+                self._state["run_end"] = None
+                restarted = True
+                if prev_end == "STOPPED_CLEAN":
+                    event = ("PROCESS_STARTED", "info", "v29 프로세스 시작 확인 (pid=%s, 시작 %s, 이전 실행은 정상 종료)" % (
+                        ident["pid"], ident["started_at"] or "-"))
+                else:
+                    how = "중단(DOWN) 관측 뒤" if prev_end == "DOWN" else "정상 종료 기록 없이 (감시 주기 사이 중단·재가동 추정)"
+                    event = ("PROCESS_RESTARTED", "error", "v29 프로세스 재가동 감지: 이전 pid=%s → 새 pid=%s, %s. "
+                             "%s — 미정리 주문 %d건, HALT %d종목, 시작 대조 결과를 확인하세요." % (
+                                 run.get("pid"), ident["pid"], how, RECOVERY_DISCLAIMER,
+                                 report["db"]["open_orders"], len(report["db"]["halts"] or {})))
+        elif st in ("DOWN", "STOPPED_CLEAN") and run is None:
+            # 감시견이 이 실행의 '살아 있는 모습'을 본 적이 없어도 (감시견이 나중에 떴거나 상태 파일이 새것),
+            # 죽은 실행의 식별자를 기록해 두어 다음 RUNNING 을 '재가동'으로 구분한다.
+            self._state["run"] = self._identity(proc)
+            self._state["run_end"] = st
+        elif st in ("DOWN", "STOPPED_CLEAN") and run is not None and self._state.get("run_end") is None:
+            self._state["run_end"] = st
+            if st == "STOPPED_CLEAN" and proc.get("pid") == run.get("pid"):
+                event = ("PROCESS_STOPPED", "info", "v29 프로세스 정상 종료 확인 (pid=%s, 미정리 주문 %d건)" % (
+                    proc.get("pid"), report["db"]["open_orders"]))
+            elif st == "STOPPED_CLEAN":
+                self._state["run_end"] = "DOWN"
+        return event, restarted
+
+    def check_once(self, now=None, ping=True):
+        """한 번 점검. ping=False 는 수동 1회 점검용: 감시견 상주 서비스가 죽어 있는데 수동 점검이 dead-man ping 을
+        대신 보내 외부 감지를 가리는 일을 막는다."""
         now_dt = now or self.now()
         now_epoch = now_dt.timestamp()
+        self._maybe_probe_fallback(now_dt)
         report = self.detect(now=now_dt)
         incidents = report["incidents"]
+        proc_state = report["process"]["state"]
         is_tg_outage = any(i["kind"] == "TELEGRAM_OUTAGE" for i in incidents)
         current_keys = {i["key"]: i for i in incidents}
         notifications = []
+        active = self._state["active"]
+        clearing = self._state.setdefault("clearing", {})
+
+        lifecycle, restarted = self._track_lifecycle(report)
+
+        # 멈춤(HANG) 상태에서 강제 종료되면 PROCESS_HANG 은 '복구'가 아니라 '중단'으로 대체된다.
+        if "PROCESS_DOWN" in current_keys and "PROCESS_HANG" in active:
+            inc = current_keys["PROCESS_DOWN"]
+            inc["msg"] += " (직전 멈춤/교착 상태에서 중단됨: PROCESS_HANG 은 복구가 아님)"
 
         for key, inc in current_keys.items():
+            clearing.pop(key, None)
             prev_ts = self._state["last_notified"].get(key)
-            if key not in self._state["active"] or prev_ts is None or (now_epoch - float(prev_ts)) >= self.cooldown_s:
+            if key not in active or prev_ts is None or (now_epoch - float(prev_ts)) >= self.cooldown_s:
                 res = self._notify(
                     inc["kind"],
                     inc["msg"],
@@ -496,30 +887,98 @@ class Watchdog:
                 )
                 notifications.append(res)
                 self._state["last_notified"][key] = now_epoch
-            self._state["active"][key] = inc["msg"]
+            active[key] = inc["msg"]
 
-        for old_key in list(self._state["active"]):
-            if old_key not in current_keys:
-                res = self._notify(
-                    "RECOVERED:" + old_key,
-                    "복구 확인: %s 해소" % old_key,
-                    now_dt,
-                    is_tg_outage=is_tg_outage,
-                    level="info",
-                    critical=False,
-                )
-                notifications.append(res)
-                self._state["active"].pop(old_key, None)
+        if lifecycle is not None:
+            kind, level, msg = lifecycle
+            dropped = [k for k in active if k not in current_keys and k not in WATCHDOG_OWN_KEYS]
+            if restarted and dropped:
+                msg += " 이전 실행의 경보 해제(복구 아님): %s" % ",".join(sorted(dropped))
+            notifications.append(self._notify(
+                kind, msg, now_dt, is_tg_outage=is_tg_outage, level=level, critical=(level != "info")))
+
+        for old_key in list(active):
+            if old_key in current_keys:
+                continue
+            decision = self._clear_decision(old_key, proc_state, restarted, current_keys)
+            if decision == "keep":
+                clearing.pop(old_key, None)
+                continue
+            if decision == "drop":
+                active.pop(old_key, None)
                 self._state["last_notified"].pop(old_key, None)
+                clearing.pop(old_key, None)
+                continue
+            # decision == "recover" / "cleared": 연속 관측으로 확인된 뒤에만 알림
+            seen = int(clearing.get(old_key) or 0) + 1
+            clearing[old_key] = seen
+            if seen < self.recover_confirm_checks:
+                continue
+            db = report["db"]
+            if decision == "recover":
+                kind = "RECOVERED:" + old_key
+                msg = "감지 조건 해소 관측: %s (같은 프로세스 pid=%s, %d회 연속 확인). %s — 미정리 주문 %d건, HALT %d종목." % (
+                    old_key, report["process"]["pid"], seen, RECOVERY_DISCLAIMER,
+                    db["open_orders"], len(db["halts"] or {}))
+            else:
+                kind = "CLEARED:" + old_key
+                msg = "중단 경보 해제: 정상 종료 기록(clean_shutdown)과 미정리 주문 0건 확인. 프로세스는 실행 중이 아님 (%s)." % (
+                    RECOVERY_DISCLAIMER)
+            notifications.append(self._notify(
+                kind, msg, now_dt, is_tg_outage=is_tg_outage, level="info", critical=False))
+            active.pop(old_key, None)
+            self._state["last_notified"].pop(old_key, None)
+            clearing.pop(old_key, None)
 
+        ping_err = self._maybe_ping(now_dt) if ping else None
+        self._beat_self(now_dt)
         self._save_state()
         report["notifications"] = notifications
+        report["lifecycle"] = lifecycle[0] if lifecycle else None
+        report["ping_error"] = ping_err
         return report
 
+    @staticmethod
+    def _clear_decision(key, proc_state, restarted, current_keys):
+        """감지 목록에서 사라진 경보 키를 어떻게 처리할지. 사라졌다는 사실만으로 RECOVERED 를 내지 않는다.
+
+        - recover: 같은 프로세스가 RUNNING(생존신호 정상)인 상태에서 조건이 해소됨이 관측됨
+        - cleared: PROCESS_DOWN 이 정상 종료 기록으로 해제됨 (재가동 아님)
+        - drop: 재시작(새 실행)으로 대체됐거나, HANG 이 DOWN 으로 대체됨 — 별도 알림(재가동/중단)이 이미 나감
+        - keep: 지금은 관측할 수 없음 (중단·멈춤·시작 중) — 경보 유지
+        """
+        if key in WATCHDOG_OWN_KEYS:
+            # 감시견이 직접 관측하는 경로(대체 웹훅 점검·dead-man ping)는 매매 프로세스 상태와 무관하다.
+            return "recover"
+        if restarted:
+            return "drop"
+        if key == "PROCESS_HANG" and "PROCESS_DOWN" in current_keys:
+            return "drop"
+        if proc_state == "RUNNING":
+            return "recover"
+        if key == "PROCESS_DOWN" and proc_state == "STOPPED_CLEAN":
+            return "cleared"
+        if key == "PROCESS_HANG" and proc_state in ("DOWN", "STOPPED_CLEAN", "NOT_STARTED"):
+            return "drop"
+        return "keep"
+
     def run_forever(self, max_cycles=None):
+        """systemd Type=notify: 첫 점검 뒤 READY=1, 매 점검 성공 뒤 WATCHDOG=1.
+
+        점검이 예외로 끝나면 WATCHDOG=1 을 보내지 않는다 → WatchdogSec 초과 시 systemd 가 감시견을 재시작하고
+        OnFailure 유닛이 알린다. 감시견이 멈춘(hang) 경우도 같은 경로로 감지된다.
+        """
         cycles = 0
+        ready_sent = False
         while max_cycles is None or cycles < max_cycles:
-            self.check_once()
+            try:
+                self.check_once()
+                if not ready_sent:
+                    self.notify_fn("READY=1")
+                    ready_sent = True
+                self.notify_fn("WATCHDOG=1")
+            except Exception as e:
+                watchdog_log_.error("watchdog check failed: %s: %s", type(e).__name__, e)
             cycles += 1
             if max_cycles is not None and cycles >= max_cycles:
                 break
@@ -531,6 +990,13 @@ def main(argv=None):
     ap.add_argument("--config", required=True)
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--status", action="store_true",
+                    help="읽기 전용 점검: 알림을 보내지 않고 감시견 상태 파일도 쓰지 않는다 (상주 감시견과 경합 없음)")
+    ap.add_argument("--fallback-test", action="store_true",
+                    help="대체 웹훅으로 수신 시험 코드를 보낸다 (받은 사람이 --fallback-confirm 으로 확인)")
+    ap.add_argument("--fallback-confirm", metavar="CODE", help="받은 수신 시험 코드를 기록한다")
+    ap.add_argument("--notify-unit-failure", metavar="UNIT",
+                    help="systemd OnFailure 용: 감시견/매매 유닛 실패를 텔레그램·대체 경로로 직접 알린다")
     a = ap.parse_args(argv)
     try:
         cfg = C.load(a.config)
@@ -540,9 +1006,38 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     for w in C.alert_warnings(cfg):
         watchdog_log_.warning(w)
+    for w in C.watchdog_warnings(cfg):
+        watchdog_log_.warning(w)
     wd = Watchdog(cfg)
+    if a.fallback_test:
+        res = wd.send_fallback_test()
+        if res["ok"]:
+            print("수신 시험 메시지를 보냈습니다 (%s). 대체 채널에서 받은 코드를 --fallback-confirm 으로 넣으세요." % res["sent_at"])
+            return 0
+        print("수신 시험 전송 실패: %s" % res["error"], file=sys.stderr)
+        return 1
+    if a.fallback_confirm:
+        ok, msg = wd.confirm_fallback_receipt(a.fallback_confirm)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+    if a.notify_unit_failure:
+        res = wd._notify(
+            "UNIT_FAILED",
+            "systemd 유닛 실패/재시작: %s (감시견 자체 중단이면 그동안 매매 프로세스 감시가 없었음)" % a.notify_unit_failure,
+            wd.now(),
+            level="critical",
+            critical=True,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["delivered"] else 1
+    if a.status:
+        res = wd.detect()
+        res["watchdog_self"] = dict(wd._state.get("watchdog") or {})
+        res["active_alerts"] = sorted(wd._state.get("active") or {})
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["healthy"] else 1
     if a.once:
-        res = wd.check_once()
+        res = wd.check_once(ping=False)
         if a.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:

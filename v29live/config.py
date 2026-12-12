@@ -36,7 +36,10 @@ DEFAULTS = {
              "alert_retry_interval_s": 30, "alert_failure_escalate_count": 3,
              "alert_fallback_webhook": "", "alert_fallback_log_path": "",
              "heartbeat_interval_s": 5, "heartbeat_stale_s": 30,
-             "watchdog_poll_s": 10, "watchdog_alert_cooldown_s": 120},
+             "watchdog_poll_s": 10, "watchdog_alert_cooldown_s": 120,
+             "watchdog_ping_url": "", "watchdog_ping_interval_s": 60, "watchdog_stale_s": 120,
+             "expect_watchdog": None, "fallback_probe_interval_s": 21600,
+             "fallback_receipt_max_age_h": 168, "allow_real_without_fallback_webhook": False},
     "exclude_symbols": [],
     "telegram": {"token_file": "", "token": "", "chat_id": "", "allowed_user_ids": [],
                  "input_timeout_s": 300, "confirm_timeout_s": 120, "poll": True},
@@ -169,6 +172,35 @@ def validate(c):
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ConfigError("risk.alert_fallback_webhook 은 유효한 http:// 또는 https:// URL 이어야 합니다")
     r["alert_fallback_webhook"] = wh
+    ping = str(r.get("watchdog_ping_url") or "").strip()
+    if ping:
+        if any(ch.isspace() for ch in ping):
+            raise ConfigError("risk.watchdog_ping_url 에 공백을 넣을 수 없습니다")
+        parsed = urllib.parse.urlsplit(ping)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ConfigError("risk.watchdog_ping_url 은 유효한 http:// 또는 https:// URL 이어야 합니다")
+    r["watchdog_ping_url"] = ping
+    for k, default_v in (("watchdog_ping_interval_s", 60), ("watchdog_stale_s", 120)):
+        try:
+            v = float(r.get(k, default_v))
+        except (TypeError, ValueError):
+            raise ConfigError("risk.%s 는 양수여야 합니다" % k) from None
+        if not (v > 0):
+            raise ConfigError("risk.%s 는 0보다 커야 합니다" % k)
+        r[k] = v
+    for k, default_v in (("fallback_probe_interval_s", 21600), ("fallback_receipt_max_age_h", 168)):
+        try:
+            v = float(r.get(k, default_v))
+        except (TypeError, ValueError):
+            raise ConfigError("risk.%s 는 0 이상 숫자여야 합니다 (0=끔)" % k) from None
+        if v < 0:
+            raise ConfigError("risk.%s 는 0 이상이어야 합니다 (0=끔)" % k)
+        r[k] = v
+    ew = r.get("expect_watchdog")
+    if ew is not None and not isinstance(ew, bool):
+        raise ConfigError("risk.expect_watchdog 는 true/false/null(실전만 true) 이어야 합니다")
+    if not isinstance(r.get("allow_real_without_fallback_webhook", False), bool):
+        raise ConfigError("risk.allow_real_without_fallback_webhook 는 true/false 로 명시")
     flp = str(r.get("alert_fallback_log_path") or "").strip()
     if flp and os.path.abspath(flp) in set(paths) | {resolve_heartbeat_path(c)}:
         raise ConfigError("risk.alert_fallback_log_path 는 db_path·lock_path·log_path·heartbeat_path 와 달라야 합니다")
@@ -207,6 +239,49 @@ def alert_warnings(c):
             "텔레그램과 risk.alert_fallback_webhook 이 모두 비어 있어 외부 사용자 알림 채널이 전혀 없습니다."
         )
     return warnings
+
+
+def resolve_watchdog_state_path(c):
+    """감시견 상태·생존신호 파일. 감시견만 쓰고, 매매 프로세스는 읽기만 한다."""
+    return resolve_heartbeat_path(c) + ".watchdog.json"
+
+
+def resolve_fallback_receipt_path(c):
+    """대체 알림 수신 확인 기록. 사람이 --fallback-test / --fallback-confirm 으로만 바꾼다."""
+    return resolve_heartbeat_path(c) + ".fallback_receipt.json"
+
+
+def expect_watchdog(c):
+    """매매 프로세스가 감시견 생존을 확인해야 하는지. 기본값(null)은 실전(real)만 true."""
+    v = (c.get("risk") or {}).get("expect_watchdog")
+    return (c.get("mode") == "real") if v is None else bool(v)
+
+
+def watchdog_warnings(c):
+    """감시견 자체의 외부 감지 경로(dead-man ping)가 비어 있을 때 경고."""
+    r = c.get("risk") or {}
+    out = []
+    if not str(r.get("watchdog_ping_url") or "").strip():
+        out.append(
+            "risk.watchdog_ping_url 이 비어 있습니다: 감시견 자체가 멈추거나 서버가 꺼지면 외부에서 감지할 경로가 "
+            "systemd 재시작과 매매 프로세스의 감시견 확인뿐입니다 (서버 전체 중단은 감지 못 함)."
+        )
+    return out
+
+
+def real_start_blockers(c):
+    """실전 시작을 막는 사유 목록. 비어 있으면 시작 가능."""
+    out = []
+    if c.get("mode") != "real":
+        return out
+    r = c.get("risk") or {}
+    if not str(r.get("alert_fallback_webhook") or "").strip() and not r.get("allow_real_without_fallback_webhook"):
+        out.append(
+            "mode=real 인데 risk.alert_fallback_webhook 이 비어 있습니다. 텔레그램 장애·프로세스 중단 때 외부 전달 경로가 "
+            "없으므로 실전 시작을 거부합니다. 웹훅을 설정하거나, 위험을 알고 진행하려면 "
+            "risk.allow_real_without_fallback_webhook=true 를 명시하세요."
+        )
+    return out
 
 
 def load(path):

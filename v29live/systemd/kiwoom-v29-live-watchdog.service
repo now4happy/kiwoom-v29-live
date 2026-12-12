@@ -1,0 +1,47 @@
+# 감시견(watchdog) 전용 유닛. 예시 파일이며 설치·enable·start 는 사람이 승인 뒤 직접 한다.
+# 매매 유닛(kiwoom-v29-live.service)과 독립: Requires/BindsTo/PartOf 를 두지 않으므로
+# 매매 프로세스가 죽거나 멈추거나 재시작돼도 감시견은 계속 돌고, 감시견 재시작도 매매에 영향을 주지 않는다.
+#
+# 설치(사람이, 승인 뒤):
+#   sudo cp kiwoom-v29-live-watchdog.service kiwoom-v29-live-alert@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now kiwoom-v29-live-watchdog
+#
+# 감시견 자신의 중단 감지 경로 (3중):
+#   1) WatchdogSec: 감시견이 매 점검 성공 뒤 sd_notify(WATCHDOG=1) 를 보낸다. 멈추거나 점검이 계속 실패하면
+#      systemd 가 강제 종료·재시작한다. 실패 상태가 되면 OnFailure 유닛이 텔레그램·대체 웹훅으로 직접 알린다.
+#   2) risk.watchdog_ping_url (dead-man 스위치): 감시견이 주기적으로 ping 한다. 서버 전체가 꺼져도
+#      외부 서비스가 ping 끊김을 사람에게 알린다. 비어 있으면 이 경로는 없다(경고 출력).
+#   3) 매매 프로세스가 감시견 상태 파일(…heartbeat.json.watchdog.json)의 생존 기록을 확인한다
+#      (risk.expect_watchdog, 실전 기본 true). 매매 프로세스가 살아 있을 때만 동작한다.
+[Unit]
+Description=kiwoom v29 live external watchdog (process/hang/kiwoom/telegram/fallback monitor)
+After=network-online.target
+Wants=network-online.target
+OnFailure=kiwoom-v29-live-alert@%n.service
+# 재시작을 포기하지 않는다 (감시견이 영구 정지하면 매매 감시가 사라짐)
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=CHANGE_ME_USER
+WorkingDirectory=/opt/kiwoom-v29-live
+Environment=PYTHONUNBUFFERED=1
+# 매매 유닛과 같은 설정 파일을 읽는다 (DB 는 읽기 전용으로 연다). 키움 키는 필요 없다.
+ExecStart=/usr/bin/python3 -X utf8 -m v29live.watchdog --config /etc/kiwoom-v29-live/config.json
+# risk.watchdog_poll_s(기본 10초)의 6배. 점검 한 주기가 DB·웹훅 타임아웃으로 길어져도 오판하지 않을 만큼 둔다.
+WatchdogSec=60
+TimeoutStartSec=120
+Restart=always
+RestartSec=10
+# 설정 오류(2)는 재시작해도 고쳐지지 않는다
+RestartPreventExitStatus=2
+# 감시견 상태 파일은 heartbeat 옆에 쓴다: 매매 유닛과 같은 StateDirectory 를 공유한다.
+StateDirectory=kiwoom-v29-live
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

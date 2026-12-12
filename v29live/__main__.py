@@ -20,9 +20,12 @@ def check(cfg):
         print("%s seed=%s core_ratio=%.2f%% 코어=%s 현금=%s 1층=%s f_lock=%s" % (
             s["code"], format(int(e.c.seed), ","), e.c.ratio * 100, format(int(e.core), ","),
             format(int(e.reserve), ","), format(int(e.budget), ","), e.c.f_lock))
-    for w in C.alert_warnings(cfg):
+    for w in C.alert_warnings(cfg) + C.watchdog_warnings(cfg):
         print("WARNING: %s" % w)
-    return 0
+    blockers = C.real_start_blockers(cfg)
+    for b in blockers:
+        print("BLOCKED: %s" % b)
+    return 1 if blockers else 0
 
 
 def main(argv=None):
@@ -32,6 +35,9 @@ def main(argv=None):
     ap.add_argument("--clear-halt", metavar="CODE")
     ap.add_argument("--watchdog", action="store_true")
     ap.add_argument("--watchdog-once", action="store_true")
+    ap.add_argument("--watchdog-status", action="store_true")
+    ap.add_argument("--fallback-test", action="store_true")
+    ap.add_argument("--fallback-confirm", metavar="CODE")
     a = ap.parse_args(argv)
     try:
         cfg = C.load(a.config)
@@ -40,10 +46,22 @@ def main(argv=None):
         return 2
     if a.check:
         return check(cfg)
-    if a.watchdog or a.watchdog_once:
+    if a.watchdog or a.watchdog_once or a.watchdog_status or a.fallback_test or a.fallback_confirm:
         from .watchdog import main as watchdog_main
         wd_args = ["--config", a.config] + (["--once"] if a.watchdog_once else [])
+        if a.watchdog_status:
+            wd_args.append("--status")
+        if a.fallback_test:
+            wd_args.append("--fallback-test")
+        if a.fallback_confirm:
+            wd_args += ["--fallback-confirm", a.fallback_confirm]
         return watchdog_main(wd_args)
+    if not a.clear_halt:
+        blockers = C.real_start_blockers(cfg)
+        if blockers:
+            for b in blockers:
+                print("시작 거부: %s" % b, file=sys.stderr)
+            return 2
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(), logging.FileHandler(cfg["log_path"], encoding="utf-8")])
     try:

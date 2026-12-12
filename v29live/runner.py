@@ -74,7 +74,9 @@ class Runner:
         self._quote_inflight_lock = threading.Lock()
         self._quote_inflight = set()
         self._started_at = None
+        self._phase = "init"
         self._hb_seq = 0
+        self._watchdog_seen = {"checked_at": None, "ok": None, "age_s": None, "reason": None}
         self._quote_seq = 0
         self._quote_loop_epoch = None
         self._quote_loop_at = None
@@ -175,8 +177,15 @@ class Runner:
     # ---------- 시작 ----------
     def start(self):
         pending_halts = []
+        self._started_at = self.now().isoformat(timespec="seconds")
+        self._phase = "starting"
+        try:
+            # 시작 대조 조회가 길어도 감시견이 이전 프로세스의 heartbeat 로 PROCESS_HANG/재시작을 오판하지 않도록
+            # 새 pid·시작 시각·phase=starting 을 먼저 남긴다.
+            self.write_heartbeat(clean_shutdown=False)
+        except Exception as e:
+            log_.warning("starting heartbeat write error: %s: %s", type(e).__name__, e)
         with self._lock:
-            self._started_at = self.now().isoformat(timespec="seconds")
             for code, spec in self.specs.items():
                 text = self.store.load_state(code)
                 if text:
@@ -226,6 +235,7 @@ class Runner:
             self.halt(code, reason)
         for warn in C.alert_warnings(self.cfg):
             self.log("warning", warn, notify=False)
+        self._phase = "running"
         self.write_heartbeat(clean_shutdown=False)
         self.alerts.enqueue_or_dispatch("info", "v29 시작 (%s)\n%s" % (self.mode, self.status_line()), keyboard=True)
 
@@ -578,7 +588,7 @@ class Runner:
             except Exception as e:
                 self._tg_poll_error = str(e)
                 self.log("warning", "텔레그램 수신 오류: %s" % e)
-        if not self.alerts.is_running():
+        if not self.alerts.async_mode:
             self.alerts.flush(now=now)
         n = self.tick_quotes(now=now)
         if self.broker and not self.watcher.is_running():
@@ -796,7 +806,9 @@ class Runner:
             "epoch": now_dt.timestamp(),
             "seq": self._hb_seq,
             "started_at": self._started_at,
+            "phase": "stopped" if clean_shutdown else self._phase,
             "clean_shutdown": bool(clean_shutdown),
+            "watchdog_seen": dict(self._watchdog_seen),
             "watcher": self.watcher.liveness_snapshot(),
             "quote_loop": {
                 "at": self._quote_loop_at,
@@ -848,9 +860,58 @@ class Runner:
                 self.log("warning", "텔레그램 수신 오류: %s" % e)
             self._stop_event.wait(1.0)
 
+    def check_watchdog_alive(self, now=None):
+        """감시견이 살아 있는지 매매 프로세스 쪽에서도 확인한다 (상호 감시).
+
+        감시견 상태 파일(감시견만 씀)의 watchdog.epoch 가 risk.watchdog_stale_s 보다 오래되면 알림을 아웃박스에 넣는다.
+        알림은 비동기 적재만 하므로 이 확인이 heartbeat 스레드를 막지 않는다. expect_watchdog 가 꺼져 있으면 건너뛴다.
+        """
+        if not C.expect_watchdog(self.cfg):
+            return None
+        now_dt = now or self.now()
+        stale_s = float(self.cfg["risk"].get("watchdog_stale_s", 120))
+        path = C.resolve_watchdog_state_path(self.cfg)
+        epoch = None
+        reason = None
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            epoch = ((data or {}).get("watchdog") or {}).get("epoch")
+        except FileNotFoundError:
+            reason = "감시견 상태 파일 없음"
+        except (OSError, ValueError) as e:
+            reason = "감시견 상태 파일 읽기 오류: %s" % type(e).__name__
+        age = None if epoch is None else now_dt.timestamp() - float(epoch)
+        if reason is None and age is None:
+            reason = "감시견 생존 기록 없음"
+        elif reason is None and age > stale_s:
+            reason = "감시견 생존 기록 %.0f초 정지 (한도 %.0f초)" % (age, stale_s)
+        started = None
+        if self._started_at:
+            try:
+                started = datetime.fromisoformat(self._started_at)
+            except ValueError:
+                started = None
+        in_grace = started is not None and (now_dt - started).total_seconds() < stale_s
+        ok = reason is None
+        self._watchdog_seen = {
+            "checked_at": now_dt.isoformat(timespec="seconds"),
+            "ok": ok,
+            "age_s": None if age is None else round(age, 1),
+            "reason": reason,
+        }
+        if not ok and not in_grace:
+            self.log("error", "감시견(watchdog) 정지 의심: %s. 외부 생존 감시가 꺼져 있을 수 있습니다." % reason,
+                     notify=True, critical=True, dedup_key="WATCHDOG_DOWN")
+        return ok
+
     def _hb_loop(self):
         interval = float(self.cfg["risk"].get("heartbeat_interval_s", 5))
         while not self._stop_event.is_set():
+            try:
+                self.check_watchdog_alive()
+            except Exception as e:
+                log_.warning("watchdog liveness check error: %s: %s", type(e).__name__, e)
             try:
                 self.write_heartbeat(clean_shutdown=False)
             except Exception as e:

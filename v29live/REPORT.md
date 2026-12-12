@@ -203,6 +203,7 @@ F 잠금 켬/끔 (같은 475050 데이터, 시드 60,000,000, 2024-01-30~2026-11
 
 ## 8. 한계·미확인
 
+- **주문 수명주기 실검증 없음 (item 70 기준 유지)**: 실제 키움(모의·실전)에서 주문 접수·부분체결·취소·취소 확인을 한 번도 확인하지 않았습니다. 모의 자격증명이 없어 item 68~70 모두 가짜 키움으로만 시험했습니다. 실전 첫 주문 전에 `mode=mock` 모의 계좌로 확인해야 합니다 (§16, `DEPLOY_CHECKLIST.md`).
 - **키움 실서버 미검증**: 필드명·경로(ka10080 `stk_min_pole_chart_qry`, kt00018 `trde_able_qty`, ka10075 `oso_qty`, kt00007 `cntr_uv`/`ord_remnq`/`ori_ord`, kt10003 `orig_ord_no`/`cncl_qty`, 토큰 오류 코드)는 키움 문서 기준이며 모의 서버로도 확인하지 않았습니다. 처음엔 `mode=mock` 으로 모의 서버에서 확인해야 합니다.
 - **분봉 시각 표기**(봉 시작인지 끝인지) 미확인 → `bar_label=auto` 가 첫 봉 시각으로 판정·저장, 설정으로 고정 가능.
 - 키움 ka10080 이 KRX 단독 시세인지 통합(KRX+NXT)인지 미확인. 백테스트 데이터(토스)는 2025-03-04 이후 통합 시세입니다.
@@ -384,3 +385,82 @@ Muse confirmed the engine source hash against the local extract. The UTC GCP run
   - `Store.mark_applied` + `Runner.apply_order_result`: `DONE` & `applied_at is null`일 때만 `Trader.apply_result()`를 최대 1회 반영하고 동일 트랜잭션으로 `link:<code>`를 해제합니다.
 - **불명 시 자동 재취소 금지 및 HALT**: `client.cancel()`이 `OrderUnknown`을 내거나 취소·체결 상태가 불명확하거나 벽시계 기한(`watch_deadline_at` / 총 미정리 예산 ≤ 360초)이 만료되면 자동 재취소 없이 즉시 `HALT`로 전환하고 해당 종목 신규 주문을 차단하며 즉시 경보를 발송합니다.
 
+## 16. 감시견 실배포·복구 알림 정확성·교착 대비 (2026-12-12, item 70 구현)
+
+기준 커밋 `fb5f95d`. 실전 주문·서버 적용·systemd 설치/enable/start 는 하지 않았습니다. 유닛은 파일만 만들었습니다.
+
+> **주문 수명주기는 미검증입니다.** 실제 키움 접수·부분체결·취소 검증은 모의 자격증명이 없어 이번에도 하지 않았습니다.
+> 아래 시험은 모두 가짜 키움·가짜 텔레그램·127.0.0.1 loopback 웹훅·실제 자식 프로세스(flock, SIGKILL)로만 했습니다.
+
+### 1) 감시견 배포·수신·중단 감지
+
+- **배포 유닛** (`v29live/systemd/`):
+  - `kiwoom-v29-live-watchdog.service`: `Type=notify`, `WatchdogSec=60`, `Restart=always`, `StartLimitIntervalSec=0`, `OnFailure=kiwoom-v29-live-alert@%n.service`. 매매 유닛과 `Requires/BindsTo/PartOf` 로 묶지 않아 서로 독립적으로 시작·재시작됩니다.
+  - `kiwoom-v29-live-alert@.service`: OnFailure 용 oneshot. `python3 -m v29live.watchdog --notify-unit-failure %i` 로 텔레그램(가능하면)·대체 웹훅에 직접 알립니다.
+  - 매매 유닛에도 같은 `OnFailure=` 를 추가했습니다. 세 파일 모두 `systemd-analyze verify` 로 문법만 확인했습니다 (설치 안 함).
+- **감시견 자신의 중단 감지 (3중)**:
+  1. systemd `WatchdogSec`: 감시견은 점검이 **성공한 뒤에만** `WATCHDOG=1` 을 보냅니다 (`sd_notify`, 외부 의존성 없음). 멈추거나 점검이 계속 실패하면 systemd 가 재시작합니다.
+  2. dead-man ping `risk.watchdog_ping_url`: 외부 서비스가 ping 끊김을 사람에게 알립니다. 서버 전체 중단도 이 경로로만 감지됩니다. 비어 있으면 경고(`config.watchdog_warnings`). ping 이 `alert_failure_escalate_count` 회 연속 실패하면 `DEADMAN_PING_FAIL`. 수동 `--watchdog-once` 는 ping 을 보내지 않습니다 (죽은 상주 감시견을 가리지 않도록).
+  3. 매매 프로세스 쪽 상호 확인 `Runner.check_watchdog_alive`: 감시견 상태 파일의 생존 기록이 `risk.watchdog_stale_s`(기본 120초)보다 오래되면 알림을 아웃박스에 넣습니다. `risk.expect_watchdog` 기본값 `null` = 실전만 켬.
+- **대체 알림 채널**:
+  - 주기 점검 `risk.fallback_probe_interval_s`(기본 6시간, 0=끔, 감시견 시작 때 1회): 웹훅으로 `type=probe` 를 보내 실패하면 `FALLBACK_OUTAGE` 를 텔레그램으로 알립니다. 실제 알림의 대체 전송이 마지막 점검 성공 뒤 `ERROR` 로 끝나도 같은 장애로 봅니다.
+  - **수신 확인**: `--fallback-test` 가 무작위 코드가 든 메시지를 웹훅으로 보내고, 사람이 받은 코드를 `--fallback-confirm <코드>` 로 넣어야 확인으로 기록됩니다. 보냈다는 것만으로는 확인이 아닙니다. 웹훅 주소가 바뀌거나 `risk.fallback_receipt_max_age_h`(기본 168시간)가 지나면 다시 해야 합니다. 상태는 `--watchdog-status` 의 `fallback_receipt`, `deploy_warnings` 에 나옵니다.
+  - **빈 웹훅으로 실전 시작 거부**: `mode=real` 이고 `risk.alert_fallback_webhook` 이 비어 있으면 `python3 -m v29live` 가 락·네트워크 전에 종료 코드 2 로 거부하고 (`RestartPreventExitStatus=2`), `--check` 는 `BLOCKED:` 와 종료 코드 1 을 냅니다. 위험을 알고 진행하려면 `risk.allow_real_without_fallback_webhook=true` 를 명시해야 합니다.
+- **읽기 전용 점검** `--watchdog-status`: 알림을 보내지 않고 감시견 상태 파일도 쓰지 않습니다. 상주 감시견이 도는 동안 수동 점검은 이것만 씁니다.
+
+### 2) 복구 알림 정확성 (SIGKILL)
+
+이전 검증에서 확인된 결함: 멈춤(`PROCESS_HANG`) 중 강제 종료하면 `PROCESS_DOWN` 과 함께 `RECOVERED:PROCESS_HANG` 이 나갔습니다. 감지 목록에서 키가 사라졌다는 것만으로 복구로 판단했기 때문입니다.
+
+- **실행 판정**: 락 파일이 있으면 flock 보유가 기준입니다 (SIGKILL 때 커널이 풉니다). pid 만 살아 있는 것은 재사용된 pid 일 수 있어 실행 중으로 보지 않습니다.
+- **프로세스 상태**: `RUNNING`, `HUNG`, `STARTING`(새 프로세스가 락은 잡았지만 heartbeat 가 아직 이전 것이거나 `phase=starting`; 유예 `max(heartbeat_stale_s, 120초)` 뒤엔 `PROCESS_HANG`), `DOWN`, `STOPPED_CLEAN`, `NOT_STARTED`. 매매 프로세스는 시작 대조 전에 `phase=starting` heartbeat 를 먼저 씁니다.
+- **실행 단위 추적**: (pid, started_at) 으로 실행을 구분해 알림 종류를 나눕니다.
+  - `PROCESS_RESTARTED`: 정상 종료 기록 없이 새 실행으로 바뀜. SIGKILL 과 재시작이 감시 주기 사이에 다 지나간 경우도 잡습니다.
+  - `PROCESS_STARTED`: 정상 종료 뒤 새로 시작.
+  - `PROCESS_STOPPED`: `clean_shutdown` 기록과 함께 종료.
+- **사라진 경보 키 처리** (`Watchdog._clear_decision`):
+  - `RECOVERED:*` 는 같은 프로세스가 `RUNNING`(생존신호 정상)인 상태에서 해소가 **연속 2회** 관측될 때만 냅니다.
+  - 중단·멈춤·시작 중에는 관측할 수 없으므로 경보를 유지합니다.
+  - `PROCESS_HANG` → `PROCESS_DOWN` 은 대체로 처리합니다. 복구 알림을 내지 않고, 중단 메시지에 "직전 멈춤 상태에서 중단됨" 을 붙입니다.
+  - 재가동으로 사라진 키는 재가동 알림에 "이전 실행의 경보 해제(복구 아님)" 로 적습니다.
+  - 정상 종료로 풀린 `PROCESS_DOWN` 은 `CLEARED:PROCESS_DOWN` 입니다.
+- 복구·재가동·해제 알림에는 모두 "이 알림은 프로세스 재가동이나 주문 정합성을 확정하지 않습니다" 와 미정리 주문 수·HALT 수를 붙입니다.
+
+### 3) 교착·지연 대비 코드 정리
+
+- **알림 동기 전송 금지**: `AlertDispatcher` 는 `start()` 이후(백그라운드 모드) `enqueue_or_dispatch` 를 항상 아웃박스 적재로만 처리합니다. 알림 스레드가 죽어도 호출 스레드(감시기·시세·heartbeat)에서 동기 전송으로 바꾸지 않고, `sync_fallback_refused` 를 세고 heartbeat 의 `alerts.alive=false` 를 감시견이 `ALERT_WORKER_DOWN` 으로 알립니다. `Runner.tick()` 도 백그라운드 모드에서는 호출 스레드에서 `flush` 하지 않습니다. 의도적 `stop()` 뒤에는 예전처럼 동기 전송을 허용합니다 (종료 직전 알림).
+- 시세 루프 판단은 시작 중 이전 heartbeat 값을 쓰지 않습니다 (`QUOTE_LOOP_HANG` 오판 방지).
+- 남은 일 (다음 워커): 공유 DB 잠금·작업자 포화·실제 네트워크 장시간 지연을 **운영 설정 값**으로 시험하고 단축 시간값 시험과 구분해 기록.
+
+### 4) 배포 준비
+
+- `v29live/DEPLOY_CHECKLIST.md`: 최종 커밋·설정·계좌·`unknown_order_link=halt`·DB 경로·기존 백업 보존·유닛·수신 확인 대조표. 계좌번호·토큰·개인 경로는 적지 않았습니다.
+
+### 새 설정 (`risk.*`)
+
+| 키 | 뜻 | 기본값 |
+|---|---|---|
+| `watchdog_ping_url` | 감시견 dead-man ping URL (http/https) | `""` (경고) |
+| `watchdog_ping_interval_s` | ping 간격 | 60 |
+| `watchdog_stale_s` | 매매 프로세스가 감시견 정지로 판단하는 한도 | 120 |
+| `expect_watchdog` | 매매 프로세스가 감시견 생존을 확인 | `null` (실전만 true) |
+| `fallback_probe_interval_s` | 대체 웹훅 주기 점검 (0=끔) | 21600 |
+| `fallback_receipt_max_age_h` | 수신 확인 유효 시간 (0=무기한) | 168 |
+| `allow_real_without_fallback_webhook` | 빈 웹훅으로 실전 시작 허용 | `false` |
+
+### 시험 (`v29live/tests/test_item70.py`, 가짜 객체만)
+
+| 묶음 | 확인한 것 |
+|---|---|
+| `TestSigkillRecoveryClassification` | 실제 자식 프로세스 + flock + SIGKILL. 멈춤 중 SIGKILL → `PROCESS_DOWN` 만, `RECOVERED:PROCESS_HANG` 없음 (이전 결함 재현 시험). pid 재사용 모사에도 DOWN. 재시작 → `PROCESS_RESTARTED`. 감시 주기 사이 재시작 감지. 정상 종료 → `PROCESS_STOPPED` → `PROCESS_STARTED`. 정상 종료 기록 해제 → `CLEARED`. 시작 중 이전 heartbeat → `STARTING`(유예 뒤 HANG) |
+| `TestRecoveryNeedsPositiveEvidence` | 멈춤·중단 중 사라진 `KIWOOM_OUTAGE` 는 유지, 같은 프로세스에서 2회 연속 관측 뒤에만 RECOVERED |
+| `TestAlertsNeverSynchronousInBackground` | 텔레그램 전송이 막힌 동안 메인·감시기 이름 스레드의 알림 호출이 즉시 반환. `sendMessage` 는 `v29-alerts` 스레드에서만. 알림 스레드 사망 시 동기 전송 0건, `tick()` 동기 flush 0건, 감시견 `ALERT_WORKER_DOWN` |
+| `TestFallbackChannelProbeAndReceipt` | 점검 실패 → 텔레그램으로 `FALLBACK_OUTAGE`, 복구. 수신 확인 코드 흐름(오답·재사용·만료·주소 변경·전송 실패) |
+| `TestWatchdogOwnLiveness` | `READY=1`/`WATCHDOG=1` 은 점검 성공 때만, 실제 AF_UNIX 소켓 수신, ping 간격·실패·수동 점검 무 ping, 매매 프로세스의 감시견 정지 감지 |
+| `TestRealStartBlockedWithoutFallbackWebhook` | 실전 + 빈 웹훅 → 락·네트워크 전에 종료 코드 2, `--check` 1 |
+| `TestSystemdUnitFiles` | 유닛 독립성·감독 설정·개인정보 없음, `--watchdog-status` 읽기 전용, `--notify-unit-failure` 대체 전달 |
+
+기존 시험 3곳은 새 의미에 맞게 고쳤습니다 (`test_independent_monitoring.py`):
+- 정상 종료 해제는 `CLEARED:PROCESS_DOWN` 입니다.
+- 중단 뒤 새 실행은 `PROCESS_RESTARTED` 입니다.
+- 같은 pid 의 HANG 해소는 2회째 관측에서 `RECOVERED` 를 냅니다.

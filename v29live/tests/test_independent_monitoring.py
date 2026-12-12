@@ -688,7 +688,11 @@ class TestExternalWatchdogAndFallback(unittest.TestCase):
             json.dump({"pid": proc.pid, "epoch": time.time(), "clean_shutdown": True}, f)
         clean_report = wd.check_once()
         self.assertTrue(clean_report["healthy"])
-        self.assertTrue(any("RECOVERED:PROCESS_DOWN" in txt for _, txt in tg_ok.sent_texts()))
+        # item 70: 사라졌다는 이유만으로 바로 알리지 않는다 (연속 2회 관측). 정상 종료 해제는 RECOVERED 가 아니라 CLEARED.
+        self.assertFalse(any("PROCESS_DOWN 해소" in txt or "CLEARED:PROCESS_DOWN" in txt for _, txt in tg_ok.sent_texts()))
+        wd.check_once()
+        self.assertTrue(any("CLEARED:PROCESS_DOWN" in txt for _, txt in tg_ok.sent_texts()))
+        self.assertFalse(any("RECOVERED:" in txt for _, txt in tg_ok.sent_texts()))
         rc_healthy = cli_main.main(["--config", cfg_path, "--watchdog-once"])
         self.assertEqual(rc_healthy, 0)
 
@@ -835,8 +839,11 @@ class TestExternalWatchdogAndFallback(unittest.TestCase):
         t5 = base_dt + timedelta(seconds=5)
         write_hb(t5.timestamp())
         rep2 = wd.check_once(now=t5)
-        self.assertEqual(rep2["notifications"], [])
-        self.assertEqual(len(wh.snapshot()), wh_mid)
+        # TELEGRAM_OUTAGE 는 쿨다운으로 재전송 안 됨. item 70: 같은 pid 의 PROCESS_HANG 해소는 연속 2회 관측 뒤에만
+        # RECOVERED 로 알린다 (8단계에서 1회, 여기서 2회째).
+        self.assertEqual([n["kind"] for n in rep2["notifications"]], ["RECOVERED:PROCESS_HANG"])
+        self.assertEqual(len(wh.snapshot()), wh_mid + 1)
+        self.assertIn("정합성을 확정하지 않습니다", wh.snapshot()[-1][1]["msg"])
 
         wd2 = Watchdog(cfg, now=clock, tg_transport=tg_ok, pid_alive_fn=lambda pid: True, lock_held_fn=lambda: True)
         t6 = base_dt + timedelta(seconds=6)
@@ -1320,10 +1327,12 @@ class TestFaultInjectionTimingsAndInvariants(_AsyncBase):
         t_alert = tg_ok.first_sent_ts("주문 중지")
         self.assertIsNotNone(t_alert)
 
-        # Watchdog detects recovery of PROCESS_DOWN.
+        # item 70: 중단 뒤 새 실행은 '복구'가 아니라 '재가동'으로 알린다 (주문 정합성 확정 아님).
         wd2 = Watchdog(cfg2, now=clock2, tg_transport=tg_ok, pid_alive_fn=lambda p: True, lock_held_fn=lambda: True)
         rep_up = wd2.check_once(now=clock2())
-        self.assertIn("RECOVERED:PROCESS_DOWN", [n["kind"] for n in rep_up["notifications"]])
+        up_kinds = [n["kind"] for n in rep_up["notifications"]]
+        self.assertIn("PROCESS_RESTARTED", up_kinds)
+        self.assertFalse([k for k in up_kinds if k.startswith("RECOVERED:")], up_kinds)
 
         record_measurement(
             "restart_during_outage",

@@ -140,6 +140,10 @@ class AlertDispatcher:
         self._thread = None
         self._last_loop_epoch = None
         self._last_loop_at = None
+        # 한 번 start() 되면(백그라운드 모드) 호출자 스레드에서 동기 전송하지 않는다.
+        # 알림 스레드가 죽어도 아웃박스에만 쌓고, 감시견이 alerts.alive=False 로 감지한다.
+        self.async_mode = False
+        self.sync_fallback_refused = 0
 
     def _has_external_fallback(self):
         return bool(self.fallback_webhook or self.fallback_sink)
@@ -168,6 +172,7 @@ class AlertDispatcher:
             return
         self._stop.clear()
         self._wake.clear()
+        self.async_mode = True
         self._record_beat()
         self._thread = threading.Thread(target=self._run_loop, name="v29-alerts", daemon=True)
         self._thread.start()
@@ -179,6 +184,8 @@ class AlertDispatcher:
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=timeout)
         self._thread = None
+        # 의도적 정지 뒤에는 이전처럼 동기 전송을 허용한다 (종료 직전 알림). 스레드가 '죽은' 경우와 구분된다.
+        self.async_mode = False
 
     def wake(self):
         self._wake.set()
@@ -203,6 +210,8 @@ class AlertDispatcher:
         st = self.status_summary()
         return {
             "alive": self.is_running(),
+            "async_mode": bool(self.async_mode),
+            "sync_fallback_refused": int(self.sync_fallback_refused),
             "at": self._last_loop_at,
             "epoch": self._last_loop_epoch,
             "pending_count": st["pending_count"],
@@ -227,7 +236,15 @@ class AlertDispatcher:
         return aid
 
     def enqueue_or_dispatch(self, level, msg, code=None, critical=False, dedup_key=None, keyboard=False):
-        if self.is_running():
+        """백그라운드 모드에서는 항상 아웃박스 적재만 한다 (호출 스레드가 HTTP 를 기다리지 않음).
+
+        알림 스레드가 죽은 경우에도 동기 전송으로 바꾸지 않는다: 그 경우 감시·시세 스레드가 텔레그램/웹훅
+        타임아웃 동안 막혀 교착·지연이 생긴다. 대신 아웃박스에 남기고 감시견이 ALERT_WORKER_DOWN 을 낸다.
+        """
+        if self.async_mode:
+            if not self.is_running() and not self._stop.is_set():
+                self.sync_fallback_refused += 1
+                alert_log_.error("alert worker not running: alert queued only (no synchronous send)")
             return self.enqueue(
                 level, msg, code=code, critical=critical, dedup_key=dedup_key, keyboard=keyboard
             )

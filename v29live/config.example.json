@@ -46,7 +46,14 @@
     "heartbeat_interval_s": 5,
     "heartbeat_stale_s": 30,
     "watchdog_poll_s": 10,
-    "watchdog_alert_cooldown_s": 120
+    "watchdog_alert_cooldown_s": 120,
+    "watchdog_ping_url": "",
+    "watchdog_ping_interval_s": 60,
+    "watchdog_stale_s": 120,
+    "expect_watchdog": null,
+    "fallback_probe_interval_s": 21600,
+    "fallback_receipt_max_age_h": 168,
+    "allow_real_without_fallback_webhook": false
   },
   "exclude_symbols": [],
   "telegram": {
