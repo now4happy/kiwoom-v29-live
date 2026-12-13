@@ -358,6 +358,47 @@ class TestCopyLockProcesses(unittest.TestCase):
                 self.assert_lock_untouched()
                 self.assertEqual(self.try_start(), 0, "lock must be released by the OS after SIGKILL (%s)" % phase)
 
+    def test_sigkill_leaves_no_unverified_copy(self):
+        """결함 수정(2/3단계): 백업 도중·최종 해시 검사 전에 죽으면 dst 가 남지 않는다 (임시 폴더만 남을 수 있음).
+        수정 전에는 검사받지 않은 사본이 성공한 사본과 같은 이름으로 남았다."""
+        for phase in ("backup", "final"):
+            with self.subTest(phase=phase):
+                p, _ = self.start_copier(phase)
+                p.send_signal(signal.SIGKILL)
+                p.communicate(timeout=30)
+                self.assertFalse(os.path.exists(self.dst), phase)
+                left = os.listdir(self.work_dir)
+                self.assertTrue(all(n.startswith(".v29-legacy-stage-") for n in left), left)
+                for n in left:
+                    shutil.rmtree(os.path.join(self.work_dir, n))
+                self.assertEqual(self.try_start(), 0)
+
+    def test_dst_appearing_during_copy_is_not_overwritten_or_removed(self):
+        """복사 도중 남이 dst 를 만들면 덮어쓰지도 지우지도 않고 거부한다. 락도 풀린다."""
+        real = LC.shutil.copyfile
+
+        def copy_and_race(a, b, *k, **kw):
+            out = real(a, b, *k, **kw)
+            if not os.path.exists(self.dst):
+                with open(self.dst, "wb") as f:
+                    f.write(b"someone else")
+            return out
+
+        with patch.object(LC.shutil, "copyfile", side_effect=copy_and_race):
+            with self.assertRaises(LC.RefuseError):
+                LC.make_copy(self.src, self.dst, lock_path=self.lock)
+        with open(self.dst, "rb") as f:
+            self.assertEqual(f.read(), b"someone else")
+        self.assertEqual(os.listdir(self.work_dir), ["v29-work.db"])
+        self.assert_lock_untouched()
+        self.assertEqual(self.try_start(), 0)
+
+    def test_published_copy_matches_reported_hash_and_has_no_sidecars(self):
+        info = LC.make_copy(self.src, self.dst, lock_path=self.lock)
+        self.assertEqual(LC._sha256(self.dst), info["dst_sha256"])
+        self.assertEqual(os.listdir(self.work_dir), ["v29-work.db"])
+        self.assertEqual(LC.report(self.dst)["exit_code"], LC.EXIT_RECONCILE)   # ACCEPTED 1건
+
     def test_exceptions_release_lock(self):
         """예외 종류별(OSError·KeyboardInterrupt·예상 못 한 오류·CLI 거부) 뒤 락이 풀리고 사본이 남지 않는다."""
         cases = {

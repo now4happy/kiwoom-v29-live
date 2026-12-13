@@ -15,6 +15,7 @@ item 71 이전 버전에서 이미 CANCELING 이던 행은 새 코드가 처음 
           그동안 매매 프로세스를 시작하면 SingleInstance 가 '이미 실행 중'으로 거부된다. 락 파일은 새로 만들지도,
           내용(pid)을 고치지도 않는다. CLI 는 --lock 또는 --no-lock 중 하나를 반드시 받는다: 둘 다 없으면 거부(종료 코드 2).
           --no-lock 은 락 없이 전후 해시만 보며(서비스 정지를 보장하지 않음) 경고를 낸다.
+          사본은 임시 폴더에서 만들고 마지막 검사 뒤에만 dst 로 내보낸다(덮어쓰지 않음): 도중에 죽으면 dst 가 생기지 않는다.
           WAL 을 떼고 원본을 immutable 로 열면 체크포인트되지 않은 변경을 놓치므로 그렇게 하지 않는다.
 - report: 작업 사본을 immutable 읽기 전용으로 열어 미정리 주문·HALT·미반영 체결·엔진 연결 불일치·스키마 누락·
           알 수 없는 주문 상태를 보여 준다. `-wal`/`-shm` 이 옆에 있으면(=원본이거나 copy 로 만들지 않은 사본) 거부한다.
@@ -173,6 +174,7 @@ def _make_copy_locked(src, dst, dst_dir):
     wal = src + "-wal"
     before = {"db": _fingerprint(src), "wal": _fingerprint(wal), "shm_present": os.path.exists(src + "-shm")}
     stage = tempfile.mkdtemp(prefix=".v29-legacy-stage-", dir=dst_dir)
+    published = False
     try:
         os.chmod(stage, 0o700)
         s_db = os.path.join(stage, "stage.db")
@@ -192,7 +194,11 @@ def _make_copy_locked(src, dst, dst_dir):
             ok = sc.execute("pragma quick_check").fetchone()[0]
             if ok != "ok":
                 raise RefuseError("작업 사본 점검 실패 (quick_check=%s): 원본은 그대로 두고 사람이 확인하세요" % ok)
-            d = sqlite3.connect(dst)
+            # item 74 (2/3단계): 사본은 임시 폴더 안에 만들고 마지막 검사를 통과한 뒤에만 dst 로 내보낸다.
+            # dst 에 직접 쓰면 백업 도중·최종 해시 검사 전에 프로세스가 죽을 때(SIGKILL·전원) 끝나지 않았거나 검사받지
+            # 않은 파일이 성공한 사본과 같은 이름으로 남는다.
+            out = os.path.join(stage, "out.db")
+            d = sqlite3.connect(out)
             try:
                 sc.backup(d)
                 d.execute("pragma journal_mode=delete")   # 사본에는 -wal 을 남기지 않는다
@@ -203,9 +209,15 @@ def _make_copy_locked(src, dst, dst_dir):
         final = {"db": _fingerprint(src), "wal": _fingerprint(wal)}
         if final["db"] != before["db"] or final["wal"] != before["wal"]:
             raise RefuseError("사본을 만드는 동안 원본이 바뀜: 서비스가 실행 중일 수 있다 (사본은 지움)")
+        for suffix in ("-wal", "-journal"):
+            if os.path.exists(out + suffix):
+                raise RefuseError("작업 사본 옆에 %s 가 남음: 사람이 확인하세요" % suffix)
+        dst_sha = _sha256(out)
+        _publish(out, dst)
+        published = True
     except BaseException:
-        # 이 호출이 만든 사본만 지운다 (dst 는 시작 때 없었음을 확인했다). 원본·WAL 은 건드리지 않는다.
-        if os.path.exists(dst):
+        # 이 호출이 내보낸 사본만 지운다. 남이 만든 dst·원본·WAL 은 건드리지 않는다.
+        if published and os.path.exists(dst):
             try:
                 os.remove(dst)
             except OSError:
@@ -221,8 +233,22 @@ def _make_copy_locked(src, dst, dst_dir):
         "wal_bytes": before["wal"]["size"] if before["wal"] else 0,
         "wal_sha256": before["wal"]["sha256"] if before["wal"] else None,
         "shm_present": before["shm_present"],
-        "dst_sha256": _sha256(dst),
+        "dst_sha256": dst_sha,
     }
+
+
+def _publish(out, dst):
+    """검사를 마친 임시 사본을 dst 로 내보낸다. 이미 있으면 덮어쓰지 않고 거부한다 (같은 파일 시스템: 임시 폴더는 dst 옆)."""
+    try:
+        os.link(out, dst)          # 원자적, dst 가 있으면 FileExistsError
+        return
+    except FileExistsError:
+        raise RefuseError("작업 사본 경로가 이미 있음 (덮어쓰지 않음): %s" % dst) from None
+    except OSError:
+        pass                       # 하드 링크를 못 쓰는 파일 시스템
+    if os.path.exists(dst):
+        raise RefuseError("작업 사본 경로가 이미 있음 (덮어쓰지 않음): %s" % dst)
+    os.rename(out, dst)
 
 
 def _open_copy(db):
