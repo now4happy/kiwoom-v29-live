@@ -1064,3 +1064,23 @@ systemd 유닛 설치·서버 적용·실전 설정/DB 접근 없음(크기 확�
 - `write_check` 는 kv 에 한 행(`db_write_check`)을 쓴다(주문·원장·HALT 와 무관). 쓰기 실패 기록이 남아 있을 때만 쓴다.
 - 운영 크기 DB·실제 systemd 아래 잠금 지연은 재지 않았다(`measure_db_lock.py` 준비만, 2단계 몫).
 - 실제 외부 채널 사람 수신 확인, 실제 키움 주문 수명주기, Windows 실행: **미검증**.
+
+## item 73 — 전체 실행 기록
+
+이 절의 값만 해당 커밋의 전체 실행 결과다.
+
+### 구현 커밋 `faa1de5` (1/3단계, GCP 서버, Python 3.10.12, 작업 트리 깨끗함 `git status --porcelain` 0줄, 다른 시험 실행과 겹치지 않게 단독)
+
+```bash
+time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
+# Ran 246 tests in 369.857s
+# OK (skipped=1)
+# real 6m10.152s
+```
+- 건너뛴 1건: `test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` (`V29_REPRO_CSV` 미설정).
+- 실패 0, 오류 0. `b258dea` 의 221건 + 새 25건(`test_item73`) = 246건.
+- 같은 실행의 측정 출력: `[item71] lock held until released, busy timeout 10s: cancel->HALT(memory block) 10.1s, watch cycle 10.1s`,
+  `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.1s, HALT in memory`.
+- 참고(최종 아님): 작업 중 첫 전체 실행에서 `test_item72_db_outage.TestLegacyCheck` 2건이 실패했다(item 73 지시로 바뀐 종료 코드·WAL 처리).
+  위 「바뀐 기존 시험 2건」대로 고친 뒤 이 실행에서 통과.
+- 이 기록을 담은 문서 커밋은 `faa1de5` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
