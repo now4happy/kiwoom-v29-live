@@ -1536,3 +1536,57 @@ python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v
 - 실제 외부 경보(텔레그램·대체 웹훅·dead-man ping)의 사람 수신: 미검증.
 - 운영 systemd 동작(시스템 매니저 설치·`Restart=`·`RestartPreventExitStatus=2 3`·`WatchdogSec`·`OnFailure`·`ProtectSystem=full`·감시견 락 경합): 미검증.
 - 실제 키움 접수·부분체결·취소·취소 확인 수명주기(모의·실전): 미검증.
+
+## item 77 — 감시견 점검 명령 충돌 정정 및 `--watchdog-status`·전체 시험 확인 (2026-12-13, 1/2단계)
+
+기준 커밋 `6974b030f03a65a52157865a6b6c3530841ce5a6` (item 76 최종; 코드·설정 템플릿·유닛은 `6a1ef2b40508cab04792310d0531da126263f355` 와 동일).
+수정한 파일: `v29live/DEPLOY_CHECKLIST.md`, `v29live/DEPLOY.md`, `v29live/VERIFY.md`(이 절).
+코드(`.py`), 설정 템플릿(`.json`), systemd 유닛(`.service`) 파일은 바꾸지 않았다 (`git diff --stat 6974b03 -- . ':(exclude)*.md'` 및 `git diff --stat 6a1ef2b -- . ':(exclude)*.md'` 출력 없음).
+서버 설치·서비스 시작/재시작·실전 주문 0건·모의 주문 0건·실제 DB 복사 0건·비밀값/계좌번호 열람 및 기록 0건. (`git push` 는 2단계 교차 검증 워커가 독립 대조 후 수행.)
+
+### 1. D3 충돌 정정 내역 및 코드 대조 근거
+
+- **기존 충돌**: `DEPLOY_CHECKLIST.md` D3 이 상주 감시견 시작 뒤 `--watchdog-once` 로 `NOT_STARTED`/정상을 확인하라고 안내한 반면, 같은 문서 하단(191행)은 "상주 감시견이 도는 동안에는 `--watchdog-once` 를 쓰지 않는다 (같은 상태 파일을 쓰고 알림을 보냄). 수동 점검은 `--watchdog-status`" 로 금지해 서로 충돌함.
+- **코드 대조 근거** (`v29live/__main__.py:37-58`, `v29live/watchdog.py:66-95, 445, 909-916, 1248-1314`):
+  - `--watchdog-once` (`watchdog.py --once`)는 `Watchdog.check_once(ping=False)` 를 실행하므로 `_maybe_probe_fallback`·`_notify` 전송, `_beat_self` 갱신, `_save_state()` 를 통한 상태 파일 `<heartbeat>.watchdog.json` 덮어쓰기(`_atomic_write_json`)를 수행해 상주 감시견과 충돌하며, `--json` 없는 기본 출력은 `healthy=%s incidents=%d` 만 출력해 `NOT_STARTED` 도 보이지 않음.
+  - `--watchdog-status` (`watchdog.py --status`)는 `Watchdog.detect()` 만 실행하는 읽기 전용 점검이다: 상태 파일을 쓰지 않고, 알림·probe·ping 을 보내지 않으며, DB 는 `file:<db_path>?mode=ro` 읽기 전용으로 열고(`_inspect_db`), 락 파일은 `_default_lock_held` 로 존재할 때만 비차단 `flock(LOCK_EX | LOCK_NB)` 을 잠깐 확인 후 바로 푼다(미존재 시 파일 생성·열기 없이 `False`, D3 시점은 매매 유닛 시작 전이라 경합 대상 없음). 출력 JSON 에 `process.state`·`watchdog_self`·`incidents`·`healthy`·`fallback_receipt`·`deploy_warnings` 를 담고 종료 코드 `0`(`healthy=true`) / `1`(`healthy=false`) / `2`(설정 오류)를 반환함.
+- **문서 정정**:
+  - `DEPLOY_CHECKLIST.md`(제목·D3·하단 안내): D3 을 감시견 유닛 시작 → `systemctl status kiwoom-v29-live-watchdog` (`active (running)`) 확인 → 읽기 전용 `--watchdog-status` 로 `process.state=NOT_STARTED`(이전 정상 종료 heartbeat 가 남은 교체 배포면 `STOPPED_CLEAN`), `healthy=true`, `incidents=[]`, `watchdog_self.seq>=1`, `fallback_receipt.ok=true`, `deploy_warnings=[]`(종료 코드 0) 확인 뒤 매매 유닛 시작으로 정정하고, 상주 감시견 실행 중 `--watchdog-once` 금지를 명시. 하단 안내도 `--watchdog-once` 가 상태 파일 덮어쓰기·알림/probe 전송 외에 기본 출력에서 `NOT_STARTED` 를 표시하지 않는 점과 상주 감시견 정지 상태 단독 점검용임을 명확히 적음.
+  - `DEPLOY.md`(제목·개요·1절·4절·7절 R5): 같은 D3 순서·`--watchdog-status` 점검과 상주 감시견 실행 중 `--watchdog-once` 금지 원칙을 일치시킴. (`VERIFY.md` 의 기존 기록에는 배포 절차 충돌 문구 없음 확인; `483`행은 과거 `test_independent_monitoring` 시험 기록.)
+
+### 2. `--watchdog-status` 및 초기 `NOT_STARTED` 검증 (Python 3.10.12, 격리 임시 디렉터리)
+
+실전 설정·실전 DB·실전 계좌를 건드리지 않고 임시 디렉터리의 가짜 설정·가짜 DB·127.0.0.1 loopback 웹훅으로 직접 실행해 확인했다.
+
+1. **감시견 기동 전 초기 상태 (dryrun 임시 설정, heartbeat 없음, DB 없음)**:
+   - `python3.10 -X utf8 -m v29live --config <임시> --watchdog-status` → 종료 코드 `0`, `"process": {"state": "NOT_STARTED", "pid": null, "started_at": null, "start_age_s": null}`, `"healthy": true`, `"incidents": []`, `"watchdog_self": {}`. 임시 폴더 파일 목록 `['config.json']` 불변(쓰기 0).
+2. **상주 감시견 실행 중 `NOT_STARTED` (real 임시 설정 + loopback 웹훅 `--fallback-test`/`--fallback-confirm` 완료 + 빈 DB `open_orders=0` + `v29live.watchdog` 백그라운드 프로세스 실행 중)**:
+   - `python3.10 -X utf8 -m v29live --config <임시> --watchdog-status` → 종료 코드 `0`, `process.state: "NOT_STARTED"`, `healthy: True`, `incidents: []`, `fallback_receipt.ok: True`, `deploy_warnings: []`, `watchdog_self.pid` = 상주 감시견 PID 일치. 연속 2회 호출 시 `watchdog_self.seq` `1` → `3` 으로 상주 감시견 갱신 확인.
+3. **상태 파일 무변경 및 `--watchdog-once` 대조**:
+   - `Watchdog.check_once(ping=False)` 직후 `--watchdog-status` 실행 시 `<heartbeat>.watchdog.json` 내용 완전 불변 (`state_file_unchanged: True`, 종료 코드 `0`, `state="NOT_STARTED"`).
+   - 이어서 `--watchdog-once` 실행 시 stdout 은 `healthy=True incidents=0` 만 출력(`NOT_STARTED` 미표시)했고 `<heartbeat>.watchdog.json` 을 덮어씀 (`state_file_unchanged_after_once: False`).
+4. **교체 배포 `clean_shutdown` 경계 확인**:
+   - `clean_shutdown=true` 인 기존 heartbeat 가 남은 임시 디렉터리에서 `--watchdog-status` → 종료 코드 `0`, `process.state: "STOPPED_CLEAN"`, `healthy: True`. (`PROCESS_DOWN` 시 종료 코드 `1`·상태 파일 미생성·알림 미전송은 기존 단위 시험 `TestSystemdUnitFiles.test_status_cli_is_read_only` 통과로 확인.)
+
+### 3. 최종 전체 시험 실행 (GCP 환경, Python 3.10.12, 가짜 키움 전용, 실전·모의 주문 0건)
+
+문서 정정 후(`DEPLOY_CHECKLIST.md`·`DEPLOY.md` 반영 뒤, `VERIFY.md` 기록 직전; `.py`/`.service`/`.json` 무변경) 전체 단위·통합 시험을 실행했다.
+
+```text
+$ python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v
+...
+test_475050_fills_byte_identical (v29live.tests.test_engine_repro.RealDataRepro) ... skipped 'V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀'
+...
+----------------------------------------------------------------------
+Ran 312 tests in 399.615s
+
+OK (skipped=1)
+```
+
+- 실행 `312`건, 통과 `311`건, 건너뜀 `1`건 (`test_engine_repro.RealDataRepro.test_475050_fills_byte_identical`, `V29_REPRO_CSV` 미설정), 실패 `0`건, 오류 `0`건. 종료 코드 `0`.
+
+### 미검증 유지 (item 76 과 동일, 삭제 없음)
+
+- 실제 외부 경보(텔레그램·대체 웹훅·dead-man ping)의 사람 수신: 여전히 **미검증**.
+- 운영 systemd 동작(시스템 매니저에서의 실제 설치·`Restart=`·`RestartPreventExitStatus=2 3`·`WatchdogSec`·`OnFailure`·`ProtectSystem=full`·감시견 락 경합): 여전히 **미검증**.
+- 실제 키움 접수·부분체결·취소·취소 확인 수명주기(모의·실전): 여전히 **미검증**.

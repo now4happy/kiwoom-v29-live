@@ -1,6 +1,6 @@
-# DEPLOY — kiwoom-v29-live 배포 준비 자료 (item 75, item 76 정정)
+# DEPLOY — kiwoom-v29-live 배포 준비 자료 (item 75, item 76·77 정정)
 
-이 문서는 **배포 준비 자료**다. 이 문서를 만든 작업(item 75·76)에서는 서버 설치·systemd 설치·enable·start·실전 주문·조회 호출·
+이 문서는 **배포 준비 자료**다. 이 문서를 만든 작업(item 75·76·77)에서는 서버 설치·systemd 설치·enable·start·실전 주문·조회 호출·
 실제 DB 복사를 하지 않았다. 배포는 승인을 받은 사람이 이 문서와 `DEPLOY_CHECKLIST.md`(A~E 표)를 한 줄씩 대조하며 한다.
 칸이 하나라도 비거나 "결정 필요"가 남아 있으면 실전(`mode=real`)으로 시작하지 않는다.
 
@@ -20,8 +20,8 @@
 
 | 항목 | 값 |
 |---|---|
-| 코드 기준 커밋 | `6a1ef2b40508cab04792310d0531da126263f355` (item 74 교차 검증 통과, 세라핀 재검증 "준비 승인 대기 가능"; item 75 최종 `3c90004a887a17aa59fb627161c316bc29bd33d3` 은 문서만 추가) |
-| 배포할 커밋 | item 76 교차 검증 뒤 보고되는 최종 커밋 (이 문서를 더한 커밋이라 이 문서 안에는 적을 수 없다). item 75·76 은 문서(`*.md`)만 바꾼다 |
+| 코드 기준 커밋 | `6a1ef2b40508cab04792310d0531da126263f355` (item 74 교차 검증 통과, 세라핀 재검증 "준비 승인 대기 가능"; item 75 최종 `3c90004a887a17aa59fb627161c316bc29bd33d3`·item 76 최종 `6974b030f03a65a52157865a6b6c3530841ce5a6` 은 문서만 추가) |
+| 배포할 커밋 | item 77 교차 검증 뒤 보고되는 최종 커밋 (이 문서를 더한 커밋이라 이 문서 안에는 적을 수 없다). item 75·76·77 은 문서(`*.md`)만 바꾼다 |
 | 엔진 파일 | `v29live/engine_v29.py` sha256 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3` (원본 `src/v29.py` 무수정 사본, REPORT §0·§13) |
 | 프로그램 버전 문자열 | `kiwoom-v29-live v1` (`runner.py` `VERSION`). 텔레그램 🚀 버튼이 엔진 sha256 앞 12자리 `b8397fecc095` 를 보여 준다 |
 | Python | 서버 3.10 (이 저장소 시험은 3.10.12). 외부 패키지 없음 (`requirements.txt`) |
@@ -41,7 +41,7 @@ sha256sum v29live/*.py v29live/config.example.json v29live/systemd/*   # 아래 
 [실행 확인] 기준 커밋 작업 트리에서 `git rev-parse HEAD` → `6a1ef2b40508cab04792310d0531da126263f355`, `sha256sum` 결과가 아래 표와 같음.
 git 이 없는 배포본(압축 파일 등)이면 1.2 표의 sha256 만으로 대조한다.
 
-### 1.2 코드·템플릿 파일 sha256 (기준 커밋 6a1ef2b 기준, item 75·76 에서 바뀌지 않음)
+### 1.2 코드·템플릿 파일 sha256 (기준 커밋 6a1ef2b 기준, item 75·76·77 에서 바뀌지 않음)
 
 | 파일 | sha256 |
 |---|---|
@@ -251,6 +251,7 @@ sha256sum <백업폴더>/v29live-<YYYYMMDD-HHMM>.db   # 출력의 '사본 sha256
   따라서 **매매 서비스를 시작(또는 재시작)한 직후에는 반드시 사람이 아래 두 상태를 함께 확인**한다:
   1. `systemctl status kiwoom-v29-live` → `active (running)` 인지 확인 (failed/exit-code 3 이면 로그로 다른 매매 프로세스가 실행 중이 아님을 확인한 뒤 사람이 다시 시작하고 재확인).
   2. `systemctl status kiwoom-v29-live-watchdog` 및 `python3 -X utf8 -m v29live --config <설정> --watchdog-status` → 감시견 정상 동작·`process.state=RUNNING` 함께 확인.
+- **감시견 먼저 시작·점검 (item 77 정정, D3)**: 매매 서비스 시작 전에 `kiwoom-v29-live-watchdog` 을 먼저 시작하고 `systemctl status kiwoom-v29-live-watchdog` 가 `active (running)` 인 것을 확인한 뒤, 읽기 전용 `python3 -X utf8 -m v29live --config <설정> --watchdog-status` 로 `process.state=NOT_STARTED`(이전 정상 종료 heartbeat 가 남은 교체 배포면 `STOPPED_CLEAN`), `healthy=true`, `incidents=[]`, `watchdog_self.seq>=1`, `fallback_receipt.ok=true`, `deploy_warnings=[]`(종료 코드 0)을 확인한다. **상주 감시견 실행 중에는 `--watchdog-once` 를 쓰지 않는다** (`--watchdog-once` 는 같은 상태 파일 `<heartbeat>.watchdog.json` 을 덮어쓰고 알림·probe 를 보낼 수 있으며, 기본 출력에 `NOT_STARTED` 도 표시하지 않는다).
 - **다른 쓰기 주체 통제 조건** (복사·복원·`--clear-halt` 동안):
   1. 배포 담당자 한 사람만 작업한다. 다른 세션·타이머·자동 업데이터가 매매 유닛을 시작하지 않는다(텔레그램 🚀 버튼은 재시작하지
      않는다: `runner.py` `system_info`).
@@ -347,13 +348,13 @@ v29 가 다루는 종목(`symbols`)은 같은 계좌에서 다른 프로그램(�
 
 하나라도 비면 `mode=real` 로 시작하지 않는다. 각 줄의 결과(값 제외)를 비공개 기록에 남긴다. `DEPLOY_CHECKLIST.md` A~E 를 함께 한다.
 
-| # | 항목 | 확인 방법 | 상태 (item 76 시점) |
+| # | 항목 | 확인 방법 | 상태 (item 77 시점) |
 |---|---|---|---|
 | R1 | 배포 커밋·해시 | 1.1 명령, 시험 실패 0 (서버) | 미실행 (서버) |
 | R2 | 설정 검증·설정값 대조 | `--check` 종료 0, BLOCKED 없음, WARNING 기록. **`--check` 성공해도 계좌 일치·사람 수신은 못 보므로** 2.1 표·B2~B13 별도 대조 (`unknown_order_link=halt`, `allow_real_without_fallback_webhook=false`, 세 경로 서로 다름, `account_no` 눈 대조) | 미실행 (실전 설정 없음) |
 | R3 | **외부 알림 사람 수신** | `sudo -u <서비스 사용자>` 로 `--fallback-test` → 사람이 받은 코드를 `--fallback-confirm <코드>` (`fallback_receipt.json` 생성 때문에 서비스 사용자로 실행) → `--watchdog-status` 의 `fallback_receipt.ok=true`. 텔레그램 "v29 시작" 수신. dead-man ping 끊김 알림이 사람에게 가는지 외부 서비스에서 시험 | **여전히 미검증** |
 | R4 | **실제 키움 주문 수명주기** | `mode=mock` 모의 계좌로 접수·부분체결·취소·취소 확인·정리(`settled_at`·`applied_at`·`filled_qty`)를 확인 | **여전히 미검증** (모의 자격증명 없음, 가짜 서버로만 시험) |
-| R5 | **systemd 유닛 설치·Restart·시작 직후 상태 확인** | 유닛 3개 설치·`CHANGE_ME_USER`·경로 교체, 감시견 먼저 시작, 매매 시작 직후 `systemctl status kiwoom-v29-live`·`kiwoom-v29-live-watchdog`·`--watchdog-status` 함께 확인(종료 3 락 경합 시 자동 재시작 안 됨), `Restart=`·`WatchdogSec`·`OnFailure`·`ExecStopPost` 동작을 시스템 매니저에서 확인 (D1~D9) | **여전히 미검증** (설치 안 함. 사용자 매니저 격리 실측만 item 71) |
+| R5 | **systemd 유닛 설치·Restart·시작 직후 상태 확인** | 유닛 3개 설치·`CHANGE_ME_USER`·경로 교체, 감시견 먼저 시작 후 `systemctl status kiwoom-v29-live-watchdog`·`--watchdog-status` 로 `NOT_STARTED`(또는 `STOPPED_CLEAN`)·`healthy=true`·`watchdog_self.seq>=1` 확인(상주 감시견 실행 중 `--watchdog-once` 금지, D3), 매매 시작 직후 `systemctl status kiwoom-v29-live`·`kiwoom-v29-live-watchdog`·`--watchdog-status` 함께 확인(종료 3 락 경합 시 자동 재시작 안 됨), `Restart=`·`WatchdogSec`·`OnFailure`·`ExecStopPost` 동작을 시스템 매니저에서 확인 (D1~D9) | **여전히 미검증** (설치 안 함. 사용자 매니저 격리 실측만 item 71) |
 | R6 | 텔레그램 전용 봇·방 | v29 전용 봇 토큰(`token_file`, 다른 봇과 공유 금지: 409 충돌), 전용 `chat_id`, `allowed_user_ids` 확정 | 결정 필요 |
 | R7 | `min_cash_reserve_krw` | 5절 결정값을 설정에 반영 (실전 전 결정 필수) | 결정 필요 |
 | R8 | `exclude_symbols` | 매직스플릿 등 같은 계좌 다른 프로그램 종목 목록 확정·반영 (실전 전 결정 필수) | 결정 필요 |

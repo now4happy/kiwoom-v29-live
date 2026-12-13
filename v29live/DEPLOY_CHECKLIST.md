@@ -1,4 +1,4 @@
-# 배포 대조 체크리스트 (item 70, item 72 에서 C1·C5·E5 보완, item 73 에서 C1·C5·E5·E6 보완, item 76 정정)
+# 배포 대조 체크리스트 (item 70, item 72 에서 C1·C5·E5 보완, item 73 에서 C1·C5·E5·E6 보완, item 76·77 정정)
 
 이 문서는 **배포 준비용**이다. 이 문서를 만든 작업에서는 서버 적용·systemd 설치·enable·start·실전 주문을 하지 않았다.
 배포는 사람이 승인을 받은 뒤 한 줄씩 대조하며 진행한다. 칸이 하나라도 비면 배포하지 않는다.
@@ -169,7 +169,7 @@ HALT 한다. 감시견 `CANCEL_UNCONFIRMED` 경보도 나가지 않는다(`cance
 |---|---|---|
 | D1 | 유닛 3개 | `kiwoom-v29-live.service`(매매), `kiwoom-v29-live-watchdog.service`(감시견), `kiwoom-v29-live-alert@.service`(실패 알림) |
 | D2 | 감시견 독립 | 감시견 유닛에 매매 유닛을 향한 `Requires/BindsTo/PartOf` 없음 (시험 `TestSystemdUnitFiles`) |
-| D3 | 감시견 먼저 | 감시견을 먼저 시작하고 `--watchdog-once` 가 `NOT_STARTED`/정상으로 보이는지 확인한 뒤 매매 유닛 시작 |
+| D3 | 감시견 먼저 (item 77 정정) | 감시견 유닛(`kiwoom-v29-live-watchdog`)을 먼저 시작해 `systemctl status kiwoom-v29-live-watchdog` 가 `active (running)` 인 것을 확인한 뒤, 읽기 전용 `python3 -X utf8 -m v29live --config <설정> --watchdog-status` 로 `process.state=NOT_STARTED`(이전 정상 종료 heartbeat 가 남은 교체 배포면 `STOPPED_CLEAN`), `healthy=true`, `incidents=[]`, `watchdog_self.seq>=1`, `fallback_receipt.ok=true`, `deploy_warnings=[]`(종료 코드 0)을 확인하고 매매 유닛을 시작한다 (**상주 감시견 실행 중 `--watchdog-once` 금지**) |
 | D4 | `CHANGE_ME_USER`·경로 | 유닛의 사용자·`WorkingDirectory`·설정 경로를 서버에 맞게 바꿈 |
 | D5 | 다른 유닛과 관계 | 서버에 이미 있는 다른 매매 유닛(매직스플릿 등)과 이름·종목·계좌·DB 가 겹치지 않음 |
 | D6 | OnFailure 동작 | item 71 격리 실측(systemd 249, 사용자 매니저): `Restart=` 자동 재시작(WatchdogSec 타임아웃·SIGKILL)에서는 OnFailure 가 **불리지 않음**, 곧바로 failed 가 되는 유닛에서는 불림. 감시견 자신의 중단은 유닛의 `ExecStopPost=… --notify-unit-stop %n` 이 알린다. 설치 뒤 시스템 유닛으로 같은 결과인지 확인 (시스템 매니저로는 미측정) |
@@ -188,7 +188,7 @@ HALT 한다. 감시견 `CANCEL_UNCONFIRMED` 경보도 나가지 않는다(`cance
 | E6 | DB 확인 불가 주문 (item 73) | `ORDER_UNVERIFIED` 는 매매 프로세스가 DB 오류(읽기 포함)로 주문 상태를 확인하지 못했다고 heartbeat(`db.order_unverified`)로 보고한 것이 `db_unavailable_alert_s`(30초) 넘게 이어질 때 나간다. 그 동안 그 종목 신규 주문은 DB 를 읽지 않고(메모리) 막히고, 기한이 지나면 마지막으로 읽은 주문 행으로 HALT 한다(취소는 보내지 않음). DB 잠금 해제·감시견 읽기 정상만으로는 풀리지 않고, 매매 프로세스가 그 주문을 DB 오류 없이 키움 조회로 다시 대조해야 풀린다(`RECOVERED:ORDER_UNVERIFIED` 에 근거 표기). 매매 프로세스가 재시작되면 메모리 목록이 사라지므로 재가동 알림에 "해제(복구 아님)"로 나온다: 시작 대조·HALT 를 직접 확인 |
 | E4 | 재시작 알림 의미 | `PROCESS_RESTARTED`·`RECOVERED:*`·`CLEARED:*` 알림은 **주문 정합성을 확정하지 않는다**. 받으면 미정리 주문·HALT·잔고를 직접 대조 |
 
-상주 감시견이 도는 동안에는 `--watchdog-once` 를 쓰지 않는다 (같은 상태 파일을 쓰고 알림을 보냄). 수동 점검은 `--watchdog-status`.
+상주 감시견이 도는 동안에는 `--watchdog-once` 를 쓰지 않는다 (같은 상태 파일 `<heartbeat>.watchdog.json` 을 덮어쓰고 알림·probe 를 보낼 수 있으며, 기본 출력은 `NOT_STARTED` 도 표시하지 않는다). 상주 감시견 실행 중 수동 점검은 항상 읽기 전용 `--watchdog-status` 만 쓴다 (`--watchdog-once` 는 상주 감시견 유닛이 정지된 상태에서의 단독 점검용).
 
 ## 미검증으로 남는 것 (배포 전에 알고 있어야 함)
 
