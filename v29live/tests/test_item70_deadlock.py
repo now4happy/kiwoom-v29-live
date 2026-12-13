@@ -529,6 +529,10 @@ class TestWorkerSaturationProductionTimeouts(_OpsBase):
         self.assertLess(sampler.max_watch_gap(), 2.0)
         slow = [(th, s) for th, s, _ in timed.snapshot() if th != "v29-alerts" and s > 0.5]
         self.assertEqual(slow, [], "alert enqueue blocked watcher workers")
+        # 정상 종목 취소는 막힌 작업자 하나가 timeout 으로 풀릴 때 전송되므로, 막힌 취소들의 HALT 와 같은 순간에 일어난다.
+        # 취소 확인(DONE)은 그 뒤 감시에서 기록되므로 잠깐 기다린다 (item 72 교차 검증에서 바로 단정해 1회 실패한 경합).
+        self.assertTrue(M.wait_until(lambda: runner.store.order(oids[healthy])["state"] == "DONE", timeout=15.0),
+                        runner.store.order(oids[healthy])["state"])
         self.assertEqual(runner.store.order(oids[healthy])["state"], "DONE")
         self.assertNotIn(healthy, runner.halts())
         cancels = ts_fake.cancel_ord_nos()
