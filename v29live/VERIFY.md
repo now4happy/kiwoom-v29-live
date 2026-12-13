@@ -1628,7 +1628,8 @@ sha256sum -c <DEPLOY.md 1.2 표 22줄>  → 22개 모두 OK (종료 0)
 
 `config.example.json` 을 그대로 복사하고 **`kiwoom.appkey_file`·`kiwoom.secretkey_file` 두 줄만** 서버의 기존 키 파일 경로
 (`/home/<서비스 사용자>/keys/<…>_appkey.txt`·`_secretkey.txt`, 파일 이름에 계좌형 숫자가 있어 적지 않음)로 채웠다. 키 파일 내용은
-열거나 출력하지 않았다(`stat` 으로 권한 `0600`, 소유자 = 서비스 사용자, 일반 파일임만 확인). 템플릿 대비 `diff` 는 이 두 줄뿐.
+열거나 출력하지 않았다(`stat` 으로 권한 `0600`, 소유자 = 서비스 사용자, 일반 파일임만 확인). 템플릿 대비 **값이 다른 키는 이 두 개뿐**
+(2/2단계 정정: 글자 단위 `diff` 는 JSON 을 다시 써서 `market.special_sessions`·`symbols` 의 줄바꿈 모양도 다르게 나온다. 값은 같다 — JSON 을 읽어 키별로 비교하면 `kiwoom.appkey_file`·`kiwoom.secretkey_file` 만 다름).
 
 | 키 | 값 |
 |---|---|
@@ -1696,3 +1697,105 @@ sudo rm -r /opt/kiwoom-v29-live
 - 실제 외부 경보(텔레그램·대체 웹훅·dead-man ping)의 사람 수신: 여전히 **미검증**.
 - 운영 systemd 실제 시작·`Restart=`·`RestartPreventExitStatus=2 3`·`WatchdogSec`·`OnFailure`·`ProtectSystem=full`·감시견 락 경합: 유닛은 **설치만** 했고 시작하지 않아 여전히 **미검증**.
 - 실제 키움 주문 수명주기(접수·부분체결·취소·취소 확인, 모의·실전): 여전히 **미검증**.
+
+## item 78 — 독립 검증 (2026-12-14 KST, 2/2단계)
+
+설치한 워커와 다른 검증자가 1/2단계 기록을 믿지 않고 서버에서 **읽기 전용**으로 다시 확인했다. 서비스 start·restart·enable,
+주문, 키움·텔레그램·웹훅 호출, `--watchdog-once`, `--fallback-test`, mode 변경, 설치물 수정, 키 파일 열람은 하지 않았다.
+검증 대상 커밋: 1/2단계 기록 커밋 `328411b4fcb2660733ff03f6f69d156a9462430f`(기준 `6af867017cd75a1fa1af5cc72ad3214390c23865`, 차이는 `VERIFY.md` 뿐).
+
+**판정: PASS** (설치물은 지시 범위·DEPLOY.md 와 맞음). 아래 지적 V1 은 이 문서에서 정정했고, V2~V5 는 설치물을 고치지 않고
+시작 전 확인·결정 항목으로 남긴다.
+
+### 1. 배포본
+
+- `/opt/kiwoom-v29-live`: `git rev-parse HEAD` → `6af867017cd75a1fa1af5cc72ad3214390c23865`, `git status --porcelain --ignored` → 출력 없음
+  (`__pycache__` 등 무시 파일도 없음), `merge-base --is-ancestor 6a1ef2b…` → `ancestor-ok`, `git diff --stat 6a1ef2b… HEAD -- . ':(exclude)*.md'` → 출력 없음.
+- `sha256sum v29live/engine_v29.py` → `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`.
+- DEPLOY.md 1.2 표를 이 저장소 문서에서 뽑아 `sha256sum -c` → 22줄 모두 OK (실패 0).
+- 소유·권한: `/opt` `root:root 0755`, `/opt/kiwoom-v29-live`·`v29live/` `<서비스 사용자>:<서비스 사용자> 0755` (V2 참고).
+- 시험(이 검증 워크트리, 코드는 배포본과 같음 — `git diff --stat 6af8670 HEAD -- . ':(exclude)*.md'` 출력 없음):
+  `PYTHONDONTWRITEBYTECODE=1 python3 -X utf8 -m unittest discover -s v29live/tests -t .` → `Ran 312 tests in 397.108s` / `OK (skipped=1)` (종료 0, 건너뜀은 `V29_REPRO_CSV` 미설정 재현 시험). 시험 뒤 `git status` 는 `VERIFY.md` 편집만.
+
+### 2. 설정 (`/etc/kiwoom-v29-live/config.json`)
+
+- 폴더 `root:<서비스 사용자> 0750`, 파일 `root:<서비스 사용자> 0640` 일반 파일 (1/2단계 기록과 같음. 서비스 사용자는 쓰기 불가 = R12 기본값).
+- JSON 을 읽어 템플릿과 키별 비교 → 다른 키는 `kiwoom.appkey_file`·`kiwoom.secretkey_file` 둘뿐 (V1).
+- 값: `mode=dryrun`, `real_confirm=""`, `quote_env=mock`, `risk.unknown_order_link=halt`, `risk.allow_real_without_fallback_webhook=false`,
+  `symbols` = `475050` 하나(seed `1000000`, core_ratio `0.19`, KOSPI, etf, enabled), `account_no`·`account_label` 빈 값,
+  `db_path`·`lock_path`·`log_path`·`heartbeat_path` 네 경로 서로 다름(모두 `/var/lib/kiwoom-v29-live/` 아래),
+  텔레그램·대체 웹훅·대체 로그·ping 빈 값, `exclude_symbols=[]`, `min_cash_reserve_krw=0`.
+- 키 파일: 경로 두 개 모두 서비스 사용자 홈의 `keys/` 아래, 일반 파일 `0600`, 소유자 = 서비스 사용자 (`os.stat` 만. 내용은 열지 않음).
+  `keys/` 폴더 `0700`, 홈 폴더 `0750` 서비스 사용자 소유. 세 유닛 모두 `ProtectHome=` 이 없어 서비스가 읽을 수 있다.
+
+### 3. systemd 유닛
+
+- `/etc/systemd/system/kiwoom-v29-live{,-watchdog,-alert@}.service`: `root:root 0644`. `diff v29live/systemd/<유닛> /etc/systemd/system/<유닛>` →
+  세 개 모두 `User=CHANGE_ME_USER` → `User=<서비스 사용자>` 한 줄만 다름.
+- `systemctl show`: 매매·감시견 둘 다 `LoadState=loaded ActiveState=inactive SubState=dead UnitFileState=disabled NeedDaemonReload=no`,
+  alert@ 는 `static`. `list-units --all 'kiwoom*'` → 0개(인스턴스 없음), `*.wants/` 에 kiwoom 링크 없음, `list-timers --all` 에 kiwoom·v29 없음.
+- `ps` 에 v29live·kiwoom 프로세스 없음. `/var/lib/kiwoom-v29-live` 없음.
+- `sudo systemd-analyze verify` (두 서비스 유닛) → kiwoom 유닛에 대한 줄 없음 (systemd 249).
+- 시작 때 상태 폴더: 매매·감시견 유닛 모두 `StateDirectory=kiwoom-v29-live` 라 systemd 가 첫 시작 때 `/var/lib/kiwoom-v29-live` 를
+  `User=` 소유(기본 0755)로 만든다. db·lock·log·heartbeat 네 경로가 모두 그 안이고, `ProtectSystem=full` 은 `/usr`·`/boot`·`/efi`·`/etc` 만
+  읽기 전용으로 하므로 `/var/lib` 쓰기는 막히지 않는다 (유닛 내용으로 판단. 시작하지 않았으므로 실측 아님).
+  alert@ 유닛에는 `StateDirectory=` 가 없다 (폴더가 아직 없을 때 실행되면 상태 파일 쓰기가 실패할 수 있음 — 미검증).
+- 다른 서비스: 실행 중 서비스 38개·타이머 24개 (1/2단계 기록과 같은 수), 실행 중 서비스 모두 `NeedDaemonReload=no`.
+  실패 상태 유닛은 `bot-office-assets.service` 하나인데, 타이머로 도는 구글 시트 읽기 작업이 시트 값 형식 오류로 12/10 이후 반복해서
+  실패해 온 것(journal 에 실패 112건)이라 이번 설치와 관계없다. 설치 시각(20:04Z) 무렵 `/etc/systemd/system` 아래에서 바뀐 파일은 kiwoom 유닛 3개뿐
+  (`orca-worker.service` enable 링크는 19:40Z, 설치 전 점검 시각 19:49Z 보다 앞서고 kiwoom 과 무관).
+
+### 4. 점검 명령 (코드로 읽기 전용임을 먼저 확인)
+
+- `--check` (`__main__.py` `check()`): `C.load`(설정 읽기) → `Trader(make_cfg(s))`(엔진 계산) → 경고·BLOCKED 출력. 파일 쓰기·DB·키·네트워크 없음.
+- `--watchdog-status` (`watchdog.py` `main --status`): `Watchdog.__init__`(상태 파일 읽기만) → `detect()` → 출력. `_inspect_db` 는
+  `file:…?mode=ro`, DB 가 없으면 열지 않음. `_default_lock_held` 는 락 파일이 없으면 열지 않음(`O_CREAT` 없음). 알림·ping·상태 저장 없음.
+- 실행 (배포 경로, `PYTHONDONTWRITEBYTECODE=1 python3 -B`):
+  - `--check` → 종료 0, BLOCKED 없음, `mode=dryrun quote_env=mock …`, `475050 seed=1,000,000 core_ratio=19.00% 코어=600,000 현금=400,000 1층=114,000 f_lock=False`,
+    WARNING 4줄 (1/2단계 기록과 같음).
+  - `--watchdog-status` → 종료 0, `process.state=NOT_STARTED`, `healthy=true`, `incidents=[]`, `watchdog_self={}`, `fallback_receipt.ok=false`
+    (`대체 웹훅 미설정`), `deploy_warnings` 2줄, `db.readable=true`·`open_orders=0` (1/2단계 기록과 같음).
+  - 실행 뒤 `/var/lib/kiwoom-v29-live` 여전히 없음, 배포본 `git status --porcelain --ignored` 출력 없음.
+
+### 5. 지적
+
+- **V1 (문서, 정정함)**: 1/2단계 2절 "템플릿 대비 `diff` 는 이 두 줄뿐" → 글자 단위 diff 에는 JSON 줄바꿈 차이도 나온다. 값 기준으로 고쳐 적었다.
+- **V2 (권한, 설치물 무수정)**: 코드 경로 `/opt/kiwoom-v29-live` 가 서비스 사용자 소유라 매매 프로세스나 같은 계정의 다른 작업이 실행 코드를
+  바꿀 수 있다. 해시 대조는 대조한 순간만 보증한다. DEPLOY.md 는 소유자를 정하지 않았고, 코드 안에 배포본을 고치는 기능은 없다
+  (🚀 버튼은 정보 표시만, DEPLOY.md 5절). 또 서비스 사용자는 다른 작업에도 쓰는 기존 운영 계정이다(유닛의 `NoNewPrivileges=true` 가 서비스 안에서의
+  권한 상승은 막는다). 시작 전 결정: 코드 경로를 `root` 소유로 바꿀지, 아니면 시작 직전에 DEPLOY.md 1.1 대조를 다시 하는 것으로 갈음할지.
+- **V3 (시작 전 확인: `quote_env=mock` + 실전 키)**: dryrun 에서 `build_client` 는 `env = quote_env` 이므로(`runner.py` `build_client`)
+  시세 조회와 토큰 발급(au10001)을 `https://mockapi.kiwoom.com` 으로 보내고, 키는 설정의 키 파일(= 실전 앱키)을 쓴다. 코드에는 키가 모의용인지
+  실전용인지 확인하는 부분이 없다. dryrun 은 `Broker` 를 만들지 않아(`mode in ("mock","real")` 일 때만) 주문·계좌 조회는 없다.
+  모의 서버가 실전 앱키를 받지 않으면 `ensure_token` 이 `토큰 발급 실패` 로 `KiwoomError` 를 내고, 종목 조회 실패가 5회 이어지면
+  `paused` 가 되지만 시세 폴링은 계속되므로 **매분 토큰 발급 시도가 장 시간 내내 반복**되고 dryrun 결과(시세·가상 체결)는 하나도 생기지 않는다.
+  모의 서버 발급은 실전 서버(`api.kiwoom.com`)와 다른 주소이므로 이 조합이 매직스플릿의 실전 토큰에 닿는 코드 경로는 없다(서버 쪽 정책은 코드로 확인 불가).
+  → 시작 전 결정: (a) 모의투자용 앱키를 따로 두고 그 파일을 지정, 또는 (b) `quote_env=real` (아래 V4 위험 포함).
+- **V4 (시작 전 확인: 같은 앱키를 매직스플릿과 공유)**: `quote_env=real`(또는 이후 `mode=real`)이면 v29 가 매직스플릿과 같은 앱키로
+  `api.kiwoom.com` 에서 따로 토큰을 받는다. v29 는 폐기(au10002)를 부르지 않는다(`kiwoom_client.py` 머리말). 하지만 키움이 같은 앱키의 새 발급 때
+  이전 토큰을 무효로 하는지는 코드로 알 수 없다. 만약 무효로 한다면 코드상 영향:
+  매직스플릿 조회(`kiwoom.py` `_read`, `can_retry`)는 8005 를 받으면 한 번 재로그인하지만, 매직스플릿 **주문**(`_request`, ORDER_IDS)에는 재발급 경로가
+  없어 그 주문이 토큰 오류로 실패한다. 반대로 매직스플릿 재로그인은 v29 토큰을 무효로 만들고, v29 는 `TOKEN_ERRORS`(8005·8001·8003, 미확인 코드)에서
+  조회마다 한 번 강제 재발급하므로 **두 프로그램이 번갈아 재발급하는 상황**이 생길 수 있다. v29 는 만료 600초 전에도 정기 재발급한다.
+  → 시작 전 결정: v29 전용 앱키를 발급받아 쓰거나, 키움 문서·문의로 "같은 앱키 다중 토큰 유지" 정책을 확인한 뒤 공유 여부를 정한다. 확인 전에는 v29 를
+  `quote_env=real` 로 시작하지 않는 것을 권한다.
+- **V5 (참고)**: 매매 유닛의 `Environment=KIWOOM_APPKEY_FILE=/etc/kiwoom-v29-live/appkey.txt`(·secretkey) 파일은 없다. 설정의
+  `kiwoom.appkey_file`·`secretkey_file` 이 우선이라(`runner.py` `k.get("appkey_file") or os.environ…`) 지금은 쓰이지 않는다. 설정 두 줄을 비우면
+  없는 파일을 읽어 시작 때 오류로 끝난다(안전한 쪽). DEPLOY_CHECKLIST B12 대조는 환경변수가 아니라 설정 경로로 한다.
+
+### 6. 시작 전 확인 항목 (이번 검증에서 추가)
+
+1. V3: dryrun 시세에 쓸 키를 정한다 (모의용 키 또는 `quote_env=real`). 지금 설정 그대로 시작하면 dryrun 이 시세를 받지 못할 수 있다.
+2. V4: 매직스플릿과 같은 앱키 공유 시 토큰 무효화 여부 확인 또는 v29 전용 앱키. 확인 전 `quote_env=real`·`mode=real` 금지 권고.
+3. V2: 코드 경로 소유자 결정, 시작 직전 DEPLOY.md 1.1 대조 재실행.
+4. 1/2단계 6절의 빈 설정(대체 웹훅·ping·v29 전용 텔레그램 봇·`account_no`·`exclude_symbols`·`min_cash_reserve_krw`)은 그대로 남음.
+
+### 확인하지 못한 것
+
+- 1/2단계 0절(설치 전 상태, daemon-reload 전 `NeedDaemonReload`)은 지난 시점이라 다시 확인할 수 없다. 파일 시각·현재 상태가 기록과 모순되지 않음만 확인.
+- 실제 시작 때 `StateDirectory` 생성·권한, alert@ 유닛 실행, 키움 서버의 모의/실전 키 처리와 다중 토큰 정책: 시작·API 호출 금지라 **미검증**.
+
+### 미검증 유지
+
+- 실제 외부 경보의 사람 수신, 운영 systemd 실제 시작·`Restart=`·`RestartPreventExitStatus=2 3`·`WatchdogSec`·`OnFailure`·`ProtectSystem=full`·
+  감시견 락 경합, 실제 키움 주문 수명주기(모의·실전): 여전히 **미검증**.
