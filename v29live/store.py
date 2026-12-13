@@ -70,6 +70,11 @@ class DbHealth:
             "read_fail_since": None, "read_fail_count": 0,
             "probe_fail_since": None, "probe_fail_count": 0,
             "last_error": None, "last_error_at": None, "last_write_ok_at": None,
+            # item 73: 종류별 마지막 실패 시각과 마지막 잠금 확인 성공 시각. 감시견은 'since 이후 한 번도 성공하지 않음'만이
+            # 아니라 '지금도 실패하고 있음'(마지막 실패가 최근)을 함께 보고 경보한다. 실패 한 번 뒤 그 종류의 시도가
+            # 없는 경우(장외·idle)를 30초 뒤 DB_UNAVAILABLE 로 오탐하지 않게.
+            "write_last_fail_at": None, "read_last_fail_at": None, "probe_last_fail_at": None,
+            "last_probe_ok_at": None, "last_read_ok_at": None,
         }
 
     def _now(self):
@@ -97,14 +102,17 @@ class DbHealth:
                 elif kind == "probe":
                     s["probe_fail_since"] = None
                     s["probe_fail_count"] = 0
+                    s["last_probe_ok_at"] = now
                 else:
                     s["read_fail_since"] = None
                     s["read_fail_count"] = 0
+                    s["last_read_ok_at"] = now
                 return
             key = kind if kind in ("write", "probe") else "read"
             if s[key + "_fail_since"] is None:
                 s[key + "_fail_since"] = now
             s[key + "_fail_count"] += 1
+            s[key + "_last_fail_at"] = now
             s["last_error"] = "%s: %s" % (type(error).__name__, error)
             s["last_error_at"] = now
 
@@ -214,6 +222,36 @@ class Store:
                 raw.execute("pragma busy_timeout=%d" % self.BUSY_TIMEOUT_MS)
         except sqlite3.Error as e:
             self.health.record("probe", e)
+            return False
+        finally:
+            self._lock.release()
+
+    WRITE_CHECK_KEY = "db_write_check"
+
+    def write_check(self, at_iso, lock_wait_s=0.5):
+        """item 73: 실패한 쓰기 뒤 '실제 쓰기 성공'을 확인한다. kv 의 db_write_check 한 행만 바꾼다 (주문·원장·HALT 무관).
+
+        잠금 확인(probe_write)만으로는 디스크·권한·I/O 로 쓰기가 실패하는 경우를 가리지 못하므로, DbHealth 의 write 실패는
+        실제 쓰기 성공으로만 지운다. 쓰기가 없는 동안(장외·idle) 실패 기록이 남아 경보가 풀리지 않는 일을 막으려고
+        heartbeat 스레드가 write 실패가 남아 있을 때만 부른다. busy timeout 은 PROBE_TIMEOUT_MS 로 짧게.
+        -> True(성공) / False(실패) / None(건너뜀: Store 잠금·트랜잭션 중)."""
+        if not self._lock.acquire(timeout=lock_wait_s):
+            return None
+        try:
+            if self._tx_depth:
+                return None
+            raw = self.con._con
+            raw.execute("pragma busy_timeout=%d" % self.PROBE_TIMEOUT_MS)
+            try:
+                self.con.execute("insert into kv(key,value) values(?,?) on conflict(key) do update set "
+                                 "value=excluded.value", (self.WRITE_CHECK_KEY, json.dumps(at_iso)))
+                return True
+            except sqlite3.Error:
+                return False         # _TrackedConnection 이 write 실패로 남겼다
+            finally:
+                raw.execute("pragma busy_timeout=%d" % self.BUSY_TIMEOUT_MS)
+        except sqlite3.Error as e:
+            self.health.record("write", e)
             return False
         finally:
             self._lock.release()

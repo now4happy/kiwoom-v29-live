@@ -75,6 +75,61 @@ class Broker:
         # item 71: DB 에 아직 기록하지 못한 취소 응답 {oid: (outcome, note)}. 같은 프로세스 안에서는 이 값이 우선하고
         # 다음 settle() 에서 다시 기록한다. 프로세스가 죽으면 사라지며, 그때는 DB 의 cancel_pending=1 이 남아 '불명'이 된다.
         self._cancel_resp = {}
+        # item 73: 마지막으로 DB 에서 읽은 주문 행 {oid: dict}. DB 읽기가 실패해도 기한·취소 상태를 이 값으로 판정한다
+        # (읽기 실패 + 메모리 취소 응답 없음 + 기한 경과에서 WAIT 를 반복하지 않게).
+        self._last_seen = {}
+        # item 73: DB 오류로 대조를 끝내지 못한 주문 {oid: {"code","since","reason"}} (메모리). 이 목록에 있는 종목은
+        # 신규 주문을 DB 를 거치지 않고 막는다. 같은 주문의 대조가 DB 오류 없이 끝까지 돈 뒤에만 지운다
+        # (DB 읽기·쓰기 성공 + 키움 조회 대조). 프로세스가 죽으면 사라지며, 그때는 시작 대조와 DB 의 미정리 행이 막는다.
+        self._unverified_lock = threading.Lock()
+        self._db_unverified = {}
+
+    # ---------- item 73: DB 확인 불가 주문의 실패 폐쇄 ----------
+    def _remember(self, o):
+        if o and o.get("id") is not None:
+            self._last_seen[o["id"]] = dict(o)
+
+    def mark_db_unverified(self, oid, code, reason):
+        with self._unverified_lock:
+            cur = self._db_unverified.get(oid)
+            since = cur["since"] if cur else self.now().isoformat(timespec="seconds")
+            self._db_unverified[oid] = {"code": code, "since": since, "reason": reason}
+
+    def clear_db_unverified(self, oid):
+        with self._unverified_lock:
+            return self._db_unverified.pop(oid, None) is not None
+
+    def release_closed_unverified(self, open_ids):
+        """item 73: DB 를 다시 읽을 수 있게 된 뒤, 미정리 목록에 없는 '상태 확인 불가' 주문을 DB 행으로 확인한다.
+        행이 정리 상태(DONE·BLOCKED·REJECTED)면 지운다 (DONE 은 키움 대조 뒤에만 기록되고, 미반영 체결은 별도 경로가
+        반영한다). 미정리 주문은 여기서 지우지 않는다: 그 주문의 감시(settle)가 DB 오류 없이 끝나야 지운다.
+        -> 지운 oid 목록. DB 오류는 그대로 둔다(다음 기회)."""
+        released = []
+        for oid in list(self.db_unverified()):
+            if oid in open_ids:
+                continue
+            try:
+                row = self.s.order(oid)
+            except sqlite3.Error:
+                continue
+            if row is not None and row.get("state") in ("DONE", "BLOCKED", "REJECTED"):
+                if self.clear_db_unverified(oid):
+                    released.append(oid)
+                self._last_seen.pop(oid, None)
+        return released
+
+    def db_unverified(self):
+        """-> {oid: {...}} 복사본 (heartbeat·상태 표시용)."""
+        with self._unverified_lock:
+            return {k: dict(v) for k, v in self._db_unverified.items()}
+
+    def db_block_reason(self, code):
+        """DB 오류로 주문 상태를 확인하지 못한 주문이 이 종목(또는 종목 불명)에 있으면 사유. DB 를 읽지 않는다."""
+        with self._unverified_lock:
+            for oid, v in sorted(self._db_unverified.items(), key=lambda kv: str(kv[0])):
+                if v.get("code") in (code, None):
+                    return "DB 오류로 주문 #%s 상태 확인 불가 (%s부터): 신규 주문 차단" % (oid, v["since"])
+        return None
 
     def _cancel_unconfirmed(self, o):
         """취소를 의도(기록)했는데 결과가 확정되지 않았는가 (전송 전 종료·응답 불명·결과 기록 실패)."""
@@ -148,6 +203,11 @@ class Broker:
         price = int(od[1])
         qty = od[2] if side == "B" else sum(x.q for x in od[2])
         lock = self._code_lock(code)
+        db_block = self.db_block_reason(code)
+        if db_block:
+            # item 73: DB 를 거치지 않고 막는다 (BLOCKED 행 기록도 DB 쓰기라 실패할 수 있다). 주문 연결 없음(None)으로 돌려준다.
+            self.log("warning", "[ORDER-SKIP] %s %s: %s" % (code, side, db_block))
+            return None, db_block
         with lock:
             reason = blocked_reason or self.s.get("halts", {}).get(code)
             if not reason and self.s.open_orders(code):
@@ -177,6 +237,8 @@ class Broker:
             reason = "주문 전 조회 실패: %s" % e
 
         with lock:
+            if not reason:
+                reason = self.db_block_reason(code)
             if not reason:
                 reason = blocked_reason or self.s.get("halts", {}).get(code)
             if not reason and self.s.open_orders(code):
@@ -237,6 +299,7 @@ class Broker:
             if not self.s.mark_submitting(oid, now_ts):
                 return self.s.order(oid)["state"]
             o = self.s.order(oid)
+            self._remember(o)
 
         ord_no = None
         err = None
@@ -262,11 +325,13 @@ class Broker:
                 )
                 changed = self.s.finish_sending(oid, "UNKNOWN", note=str(err), watch_deadline_at=dl)
                 cur = self.s.order(oid)
+                self._remember(cur)
                 log_call = ("error", "[ORDER-UNKNOWN] #%s %s: %s (재전송하지 않고 조회로 확인)" % (oid, o["code"], err))
             else:
                 dl = self._total_budget_deadline_iso(o, now_dt)
                 changed = self.s.finish_sending(oid, "ACCEPTED", ord_no=ord_no, watch_deadline_at=dl)
                 cur = self.s.order(oid)
+                self._remember(cur)
                 if not changed and cur and cur["state"] == "HALT":
                     self.s.update_order(
                         oid,
@@ -331,15 +396,36 @@ class Broker:
 
     # ---------- 다음 봉: 정리 ----------
     def check_accepted_before_cancel(self, oid, own_qty):
-        """60초 만료 전 ACCEPTED 주문 비파괴 감시: 완전체결 확인 시만 DONE, 아니면 ACCEPTED 유지."""
+        """60초 만료 전 ACCEPTED 주문 비파괴 감시: 완전체결 확인 시만 DONE, 아니면 ACCEPTED 유지.
+
+        item 73: DB 오류(읽기 포함)는 예외로 내보내지 않는다. 그 주문을 '상태 확인 불가'로 두어 신규 주문을 막고 WAIT.
+        취소 전 단계라 취소는 보내지 않았다 (기한 판정은 settle 몫)."""
+        try:
+            res = self._check_accepted_before_cancel(oid, own_qty)
+        except sqlite3.Error as e:
+            db_fail_log_.error("[ORDER-DB-FAIL] #%s 취소 전 감시 중 DB 오류: %s: %s", oid, type(e).__name__, e)
+            self.mark_db_unverified(oid, (self._last_seen.get(oid) or {}).get("code"),
+                                    "취소 전 감시 중 DB 오류 (%s)" % type(e).__name__)
+            return WAIT, "취소 전 감시 DB 오류 (%s): 신규 주문 차단, 다음 감시에서 다시" % type(e).__name__
+        if res is not None and not (res[0] == WAIT and str(res[1]).startswith("감시 시작 DB 기록 실패")):
+            self.clear_db_unverified(oid)
+            if res[0] == DONE:
+                self._last_seen.pop(oid, None)
+        elif res is not None:
+            self.mark_db_unverified(oid, (self._last_seen.get(oid) or {}).get("code"), res[1])
+        return res
+
+    def _check_accepted_before_cancel(self, oid, own_qty):
         o = self.s.order(oid)
         if not o or o["state"] != "ACCEPTED":
             return None
+        self._remember(o)
         log_call = None
         with self._code_lock(o["code"]):
             o = self.s.order(oid)
             if not o or o["state"] != "ACCEPTED":
                 return None
+            self._remember(o)
             now_dt = self.now()
             now_ts = now_dt.isoformat(timespec="seconds")
             try:
@@ -387,51 +473,79 @@ class Broker:
             self.log(*log_call)
         return DONE, qty, avg
 
-    def settle(self, oid, own_qty, increment_checks=True):
+    def settle(self, oid, own_qty, increment_checks=True, snapshot=None):
         """-> (DONE, qty, avg_px) / (WAIT, 사유) / (HALT, 사유)
 
         item 72: DB 오류(잠금이 busy timeout 보다 길게 유지 등)가 대조 중 어디서 나도 예외로 끝내지 않는다.
         감시 주기 시작 때의 기록(last_watch_at)이 실패해도 대조는 계속하고, 그 밖의 DB 오류는 _settle_db_error 가
         아는 사실(취소 상태 불명·기한 초과)로 HALT/WAIT 를 정한다. 취소는 다시 보내지 않는다.
+
+        item 73: 대조가 DB 오류로 끝나지 못하면(예외·부수 기록 실패) 그 주문을 '상태 확인 불가'로 메모리에 두어 같은 종목
+        신규 주문을 DB 없이 막고 heartbeat 로 감시견에 알린다. DB 오류 없이 끝까지 대조된 뒤에만 지운다.
+        snapshot: 호출자가 방금 DB 에서 읽은 주문 행 (감시기). DB 읽기가 실패할 때 기한 판정에 쓴다.
         """
+        if snapshot is not None and oid not in self._last_seen:
+            self._remember(snapshot)
+        flags = []
         try:
-            return self._settle(oid, own_qty, increment_checks)
+            res = self._settle(oid, own_qty, increment_checks, _db_flags=flags)
         except sqlite3.Error as e:
             return self._settle_db_error(oid, e)
+        if flags:
+            code = (self._last_seen.get(oid) or {}).get("code")
+            self.mark_db_unverified(oid, code, "주문 대조 중 DB 기록 실패 (%s)" % flags[0])
+        else:
+            self.clear_db_unverified(oid)
+            if res and res[0] == DONE:
+                self._last_seen.pop(oid, None)
+        return res
 
     def _settle_db_error(self, oid, err):
-        """DB 오류로 대조를 끝내지 못했을 때의 판정. DB 읽기도 실패하면 메모리의 취소 응답만 본다."""
+        """DB 오류로 대조를 끝내지 못했을 때의 판정. DB 읽기도 실패하면 메모리의 취소 응답과
+        마지막으로 읽은 주문 행(item 73)을 본다. 어느 경우든 그 주문을 '상태 확인 불가'로 표시해 신규 주문을 막는다."""
         db_fail_log_.error("[ORDER-DB-FAIL] #%s 주문 대조 중 DB 오류: %s: %s", oid, type(err).__name__, err)
         mem = self._cancel_resp.get(oid)
         o = None
+        read_failed = False
         try:
             o = self.s.order(oid)
         except sqlite3.Error as e2:
+            read_failed = True
             db_fail_log_.error("[ORDER-DB-FAIL] #%s 주문 읽기 실패: %s: %s", oid, type(e2).__name__, e2)
+        if o is not None:
+            self._remember(o)
+        seen = o if o is not None else self._last_seen.get(oid)
         why = "DB 오류로 주문 대조 중단 (%s)" % type(err).__name__
+        self.mark_db_unverified(oid, (seen or {}).get("code"), why + (", 주문 읽기 실패" if read_failed else ""))
         if o is not None and o.get("state") in ("DONE", "BLOCKED", "REJECTED"):
             return WAIT, "%s: 이미 %s 로 기록됨, 다음 감시에서 다시 확인" % (why, o["state"])
-        if (mem is not None and mem[0] == "UNKNOWN") or (o is not None and self._cancel_unconfirmed(o)):
-            return HALT, "%s, 취소 상태 불명 (자동 재취소 안 함, 수동 확인)" % why
-        if o is not None:
-            unknown = o["state"] in ("SENDING", "UNKNOWN", "NOT_FOUND") or (o["state"] == "HALT" and not o["ord_no"])
-            deadline = self.unknown_deadline(o) if unknown else self.cancel_deadline(o)
+        src = "" if o is not None else " (주문 읽기 실패: 마지막으로 읽은 행 %s 기준)" % ("있음" if seen else "없음")
+        if (mem is not None and mem[0] == "UNKNOWN") or (seen is not None and self._cancel_unconfirmed(seen)):
+            return HALT, "%s, 취소 상태 불명%s (자동 재취소 안 함, 수동 확인)" % (why, src)
+        if seen is not None:
+            unknown = seen.get("state") in ("SENDING", "UNKNOWN", "NOT_FOUND") or (
+                seen.get("state") == "HALT" and not seen.get("ord_no"))
+            deadline = self.unknown_deadline(seen) if unknown else self.cancel_deadline(seen)
             if deadline is not None and self.now() >= deadline:
-                return HALT, "%s (경과 시간 초과)" % why
+                return HALT, "%s (경과 시간 초과)%s" % (why, src)
+            if o is None:
+                return WAIT, "%s, 주문 읽기 실패%s: 기한 전, 다음 감시에서 다시 (신규 주문 차단)" % (why, src)
         elif mem is None:
-            return WAIT, "%s, 주문 읽기도 실패: 다음 감시에서 다시" % why
+            return WAIT, "%s, 주문 읽기도 실패: 다음 감시에서 다시 (신규 주문 차단)" % why
         return WAIT, "%s: 다음 감시에서 다시" % why
 
-    def _settle(self, oid, own_qty, increment_checks=True):
+    def _settle(self, oid, own_qty, increment_checks=True, _db_flags=None):
         o = self.s.order(oid)
         if not o:
             return DONE, 0, 0.0
+        self._remember(o)
         pending_logs = []
         result = None
         with self._code_lock(o["code"]):
             o = self.s.order(oid)
             if not o:
                 return DONE, 0, 0.0
+            self._remember(o)
             st = o["state"]
             if st in ("BLOCKED", "REJECTED"):
                 return DONE, 0, 0.0
@@ -610,6 +724,7 @@ class Broker:
                                     # 정리는 확인됐지만 기록하지 못함: 원장 반영 없이 다음 감시에서 다시 확인·기록한다.
                                     db_fail_log_.error("[ORDER-DB-FAIL] #%s 정리(DONE) 기록 실패: %s: %s",
                                                        oid, type(e).__name__, e)
+                                    db_failed.append(e)
                                     result = (WAIT, "정리 확인(%s주) 뒤 DB 기록 실패, 다음 감시에서 다시 기록" % qty)
                                 else:
                                     self._cancel_resp.pop(oid, None)
@@ -625,6 +740,9 @@ class Broker:
                 result = unresolved("주문 대조 조회 실패: %s" % e, force_halt=cancel_unknown, query_err=True)
             except _EarlyResult as er:
                 result = er.result
+        if db_failed and _db_flags is not None:
+            e0 = db_failed[0]
+            _db_flags.append(e0 if isinstance(e0, str) else type(e0).__name__)
         for lc in pending_logs:
             self.log(*lc)
         return result

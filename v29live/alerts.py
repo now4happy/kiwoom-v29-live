@@ -154,7 +154,14 @@ class AlertDispatcher:
         return bool(self.fallback_webhook or self.fallback_sink)
 
     def _stats(self):
-        return dict(self.s.get("alert_stats") or {
+        # item 73: DB 읽기가 실패해도 알림 전달(텔레그램·대체 웹훅)을 끝까지 하도록 마지막으로 읽은 통계를 쓴다.
+        try:
+            st = self.s.get("alert_stats")
+            self._last_stats = dict(st) if st else None
+        except sqlite3.Error as e:
+            alert_log_.error("alert_stats DB 읽기 실패(마지막 값 사용): %s: %s", type(e).__name__, e)
+            st = getattr(self, "_last_stats", None)
+        return dict(st or {
             "total_failures": 0,
             "consecutive_failures": 0,
             "first_failed_at": None,

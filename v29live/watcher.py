@@ -36,6 +36,41 @@ class CancelWatcher:
         self._last_loop_epoch = None
         self._last_loop_at = None
         self._loop_seq = 0
+        # item 73: 마지막으로 DB 에서 읽은 미정리 주문 {oid: row}. DB 읽기가 실패하면 이 목록으로 감시를 이어 간다
+        # (기한 HALT·신규 주문 차단). DB 에서 사라진(정리된) 주문은 다음 성공 읽기에서 빠진다.
+        self._last_open = {}
+        self._open_read_fail = None
+
+    def _read_open_orders(self):
+        """-> 미정리 주문 목록. DB 읽기가 실패하면 마지막으로 읽은 목록을 돌려주고 각 주문을 '상태 확인 불가'로 둔다."""
+        try:
+            opens = self.s.open_orders()
+        except sqlite3.Error as e:
+            self._open_read_fail = "%s: %s" % (type(e).__name__, e)
+            logging.getLogger("v29live").error(
+                "[ORDER-DB-FAIL] 미정리 주문 목록 읽기 실패, 마지막 목록 %d건으로 감시 계속(신규 주문 차단): %s",
+                len(self._last_open), self._open_read_fail)
+            snaps = [dict(o) for _, o in sorted(self._last_open.items())]
+            if self.broker is not None:
+                for o in snaps:
+                    self.broker.mark_db_unverified(o["id"], o.get("code"),
+                                                   "미정리 주문 목록 DB 읽기 실패 (%s)" % type(e).__name__)
+            return snaps
+        self._open_read_fail = None
+        self._last_open = {o["id"]: dict(o) for o in opens}
+        if self.broker is not None:
+            for o in opens:
+                self.broker._remember(o)      # 다른 경로(Runner.step)의 settle 도 마지막 행으로 기한을 판정하게
+            if self.broker.db_unverified():
+                self.broker.release_closed_unverified(set(self._last_open))
+        return opens
+
+    def _safe_unapplied(self):
+        try:
+            return self.s.unapplied_orders()
+        except sqlite3.Error as e:
+            logging.getLogger("v29live").error("[ORDER-DB-FAIL] 미반영 체결 목록 읽기 실패: %s: %s", type(e).__name__, e)
+            return []
 
     def _safe_log(self, level, msg, code=None):
         """오류 처리 중의 기록이 또 실패해도(DB 잠금 등) 감시 스레드·작업자가 죽지 않게 한다."""
@@ -129,12 +164,12 @@ class CancelWatcher:
         watch_interval_s = float(risk.get("watch_interval_s", 15))
         cancel_after_s = self._effective_cancel_after_s()
 
-        for o in self.s.unapplied_orders():
+        for o in self._safe_unapplied():
             if self._stop.is_set():
                 return
             self._submit_bg_task(("unapplied", o["id"]), o["code"], self._apply_unapplied_order, o, now_dt)
 
-        for o in self.s.open_orders():
+        for o in self._read_open_orders():
             if self._stop.is_set():
                 return
             oid = o["id"]
@@ -149,12 +184,16 @@ class CancelWatcher:
                 continue
             unknown = st in ("SENDING", "UNKNOWN", "NOT_FOUND") or (st == "HALT" and not o.get("ord_no"))
             deadline = self.broker.unknown_deadline(o) if unknown else self.broker.cancel_deadline(o)
-            if not o.get("watch_deadline_at") and deadline is not None:
+            if not o.get("watch_deadline_at") and deadline is not None and self._open_read_fail is None:
                 with self._code_lock(code):
-                    cur = self.s.order(oid)
-                    if cur and not cur.get("watch_deadline_at"):
-                        if self._try_write(oid, watch_deadline_at=deadline.isoformat(timespec="seconds")):
-                            o = self.s.order(oid)
+                    try:
+                        cur = self.s.order(oid)
+                        if cur and not cur.get("watch_deadline_at"):
+                            if self._try_write(oid, watch_deadline_at=deadline.isoformat(timespec="seconds")):
+                                o = self.s.order(oid) or o
+                    except sqlite3.Error as e:
+                        logging.getLogger("v29live").error("[ORDER-DB-FAIL] #%s 감시 기한 확인 읽기 실패: %s: %s",
+                                                           oid, type(e).__name__, e)
             if not self._is_due(o, now_dt, watch_interval_s, cancel_after_s, deadline):
                 continue
             self._submit_bg_task(
@@ -247,12 +286,32 @@ class CancelWatcher:
         result_tuple = None
 
         with self._code_lock(code):
-            cur = self.s.order(oid)
-            if not cur or cur["state"] in ("DONE", "BLOCKED", "REJECTED"):
+            try:
+                cur = self.s.order(oid)
+                read_ok = True
+            except sqlite3.Error as e:
+                logging.getLogger("v29live").error("[ORDER-DB-FAIL] #%s 감시 주문 읽기 실패: %s: %s",
+                                                   oid, type(e).__name__, e)
+                cur = None
+                read_ok = False
+            if not read_ok:
+                # item 73: 주문을 읽을 수 없다. broker.settle 이 마지막으로 읽은 행(o)으로 기한·취소 상태를 판정하고
+                # (기한 경과·취소 불명이면 HALT) 그 주문을 '상태 확인 불가'로 두어 신규 주문을 막는다. 취소는 보내지 않는다
+                # (settle 의 첫 읽기가 실패하면 키움 조회·취소 단계까지 가지 않는다).
+                res = self.broker.settle(oid, self._own_qty_fn(code), increment_checks=False, snapshot=o)
+                if res[0] == HALT:
+                    halt_reason = res[1]
+                elif res[0] == DONE:
+                    settled_args = (code, oid, res[1], res[2])
+                result_tuple = (oid, code, res[0])
+            elif not cur or cur["state"] in ("DONE", "BLOCKED", "REJECTED"):
                 return None
-            o = cur
+            else:
+                o = cur
             st = o["state"]
-            if st == "HALT" and (o.get("note") or "").startswith(RECOVERY_CONFLICT):
+            if result_tuple is not None:
+                pass
+            elif st == "HALT" and (o.get("note") or "").startswith(RECOVERY_CONFLICT):
                 halt_reason = o["note"][len(RECOVERY_CONFLICT):]
                 result_tuple = (oid, code, HALT)
             else:
@@ -260,7 +319,10 @@ class CancelWatcher:
                 deadline = self.broker.unknown_deadline(o) if unknown else self.broker.cancel_deadline(o)
                 if not o.get("watch_deadline_at") and deadline is not None:
                     if self._try_write(oid, watch_deadline_at=deadline.isoformat(timespec="seconds")):
-                        o = self.s.order(oid)
+                        try:
+                            o = self.s.order(oid) or o
+                        except sqlite3.Error:
+                            pass
 
                 if not force and not self._is_due(o, now_dt, watch_interval_s, cancel_after_s, deadline):
                     return None
@@ -283,7 +345,7 @@ class CancelWatcher:
                         result_tuple = (oid, code, res[0])
 
                 if result_tuple is None:
-                    res = self.broker.settle(oid, own_qty, increment_checks=False)
+                    res = self.broker.settle(oid, own_qty, increment_checks=False, snapshot=o)
                     if res[0] == DONE:
                         clear_alert = True
                         settled_args = (code, oid, res[1], res[2])
@@ -301,7 +363,11 @@ class CancelWatcher:
         if settled_args is not None and self._on_settled is not None:
             self._on_settled(*settled_args, now_dt=now_dt)
         if query_fail_reason is not None:
-            self._check_query_failure_alert(oid, code, query_fail_reason, now_dt)
+            try:
+                self._check_query_failure_alert(oid, code, query_fail_reason, now_dt)
+            except sqlite3.Error as e:      # item 73: 이 읽기 실패가 아래 HALT 를 건너뛰게 하지 않는다
+                logging.getLogger("v29live").error("[ORDER-DB-FAIL] #%s 조회 실패 경보 확인 읽기 실패: %s: %s",
+                                                   oid, type(e).__name__, e)
         if halt_reason is not None and self._on_halt is not None:
             self._on_halt(code, halt_reason)
         return result_tuple
@@ -316,7 +382,7 @@ class CancelWatcher:
 
         results = []
         # 1) 이미 브로커에서 DONE 이지만 아직 Trader 원장에 미반영된 주문 복구
-        for o in self.s.unapplied_orders():
+        for o in self._safe_unapplied():
             results.append(self._apply_unapplied_order(o, now_dt))
 
         risk = self.cfg["risk"]
@@ -324,7 +390,7 @@ class CancelWatcher:
         cancel_after_s = self._effective_cancel_after_s()
 
         # 2) 미정리 주문 감시 (종목이 여럿이면 병렬 감시해 한 종목 조회 지연이 다른 종목을 막지 않게 한다)
-        opens = self.s.open_orders()
+        opens = self._read_open_orders()
         if len(opens) <= 1:
             for o in opens:
                 res = self._watch_one(o, now_dt, watch_interval_s, cancel_after_s, force=force)

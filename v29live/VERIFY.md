@@ -983,3 +983,84 @@ time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
 - 감시견 `state['db'].read_fail_since` 는 상태 파일에 남는다. 감시견이 읽기 실패 중 멈췄다가 한참 뒤 다시 떠 첫 읽기가 잠깐 잠기면 바로 경보할 수 있다(오탐 방향).
 
 미검증 (이번에도): 실제 외부 채널 사람 수신 확인, 실제 키움 주문 수명주기, Windows 실행, 실제 systemd 아래 DB 잠금, 운영 크기 DB.
+
+## DB 읽기 불가 실패 폐쇄·WAL 작업 사본·legacy_check 엄격화·DB 경보 오탐 대책 (2026-12-13, item 73 — 1/3단계 구현)
+
+기준 커밋 `b258dea`. 시험·측정 보강(2단계)·교차 검증(3단계)은 다른 워커가 한다.
+실전·모의 주문 0건, 실제 키움·텔레그램·외부 네트워크 0건(가짜 키움·임시 SQLite·메모리 전송만).
+systemd 유닛 설치·서버 적용·실전 설정/DB 접근 없음(크기 확인을 위한 열람도 없음).
+
+### b258dea 에서 재현한 결함 (기준 트리를 `git archive` 로 뽑은 사본에서, 공통 API 만 쓰는 재현 스크립트)
+
+| # | 상황 | b258dea | 이 커밋 |
+|---|---|---|---|
+| 1 | ACCEPTED 주문, 기한 1시간 경과, 주문 행 읽기 실패, 메모리 취소 응답 없음 → `broker.settle` | `wait` | `halt` (마지막으로 읽은 행으로 기한 판정) |
+| 1 | 같은 상황에서 Store 읽기 전체 실패 → `watch_orders(force=True)` | `OperationalError` 가 밖으로 나감 | 반환, 같은 주기 HALT(메모리) |
+| 1 | 그 뒤 `runner.halts()` | `OperationalError` (halt() 안에서도 같아 HALT 알림 경로가 끊김) | 마지막 값 + 메모리 HALT |
+| 2 | 비정상 종료로 `-wal` 이 남은 원본 → `legacy_check copy` | 거부 | 사본 생성(원본·WAL 불변) |
+| 2 | C5 2단계 안내대로 `.db`+`-wal` 을 다른 폴더로 `cp` 후 그 복사본을 `--src` | **다시 거부 (모순)** | 동작하지만 문서에서 폐기 |
+| 2 | 원본 `.db` 만 immutable 로 열기 | 최신 행 0건 (WAL 에만 있음) | 같음 (그래서 그렇게 하지 않음) |
+| 3 | `settled_at`·`applied_at`·`kv` 없는 DB, 미정리 0 → `report` | 종료 코드 0 | 3 |
+| 3 | 알 수 없는 상태 `WEIRD` 행 | 0 | 3 |
+| 3 | 미정리 0, kv `halts` 만 있음 | 0 | 1 |
+| 4 | 읽기 실패 1회 뒤 70초 동안 읽기 시도 없음(heartbeat 신선) → 감시견 | `DB_UNAVAILABLE` | 경보 없음 |
+
+### 고친 것
+1. **DB 읽기 불가 시 실패 폐쇄** (`broker.py`, `watcher.py`, `runner.py`, `alerts.py`)
+   - Broker 가 마지막으로 읽은 주문 행을 메모리에 둔다(감시기 목록 읽기·`send()`·시작 대조·`settle` 이 갱신). DB 오류로 대조가 끝나지
+     못하면 `_settle_db_error` 가 DB 행, 없으면 이 행으로 '취소 상태 불명'·기한 경과를 판정해 HALT 한다. 행이 하나도 없으면 WAIT.
+   - DB 오류로 대조를 끝내지 못한 주문은 메모리 '상태 확인 불가' 목록(`order_unverified`)에 오른다. 그 종목 신규 주문은
+     `block_reason`·`prepare` 에서 DB 를 읽지 않고 막힌다(`prepare` 는 BLOCKED 행도 쓰지 않고 연결 없음으로 돌려줌).
+     목록에서 빠지는 조건: 그 주문의 `settle`/취소 전 감시가 DB 읽기·쓰기 오류 없이 키움 조회까지 끝남, 또는 DB 를 다시 읽을 수 있게 된 뒤
+     그 행이 정리 상태(DONE·BLOCKED·REJECTED)임을 확인. DB 잠금이 풀린 것만으로는 빠지지 않는다.
+   - 감시기는 미정리 목록·주문 읽기가 실패하면 마지막 목록으로 감시를 이어 간다(기한 HALT). 취소는 보내지 않는다(취소 의도 기록이 먼저 필요).
+   - `halts()` 는 DB 읽기 실패에도 예외 없이 마지막 값 + 메모리 HALT. 알림 처리 중 DB 오류가 HALT 호출자를 끝내지 않는다(`Runner.log`,
+     `AlertDispatcher._stats`).
+   - heartbeat `db.order_unverified`·`db.open_read_fail` → 감시견 `ORDER_UNVERIFIED`(critical, 30초 유예). 해제는 매매 프로세스가
+     목록이 비었다고 보고할 때만(`RECOVERED:ORDER_UNVERIFIED` 에 근거와 "계좌 대조는 이 알림으로 확정되지 않음"). 매매 프로세스 재시작은
+     재가동 알림의 "경보 해제(복구 아님)".
+2. **WAL 포함 작업 사본** (`legacy_check.py copy`, `DEPLOY_CHECKLIST.md` C1·C5·「WAL 작업 사본」)
+   - 원본 `.db`·`-wal` 을 sqlite 로 열지 않고 바이트 복사 → 임시 폴더에서 WAL 반영·`quick_check` → 백업 API 로 사본. 복사 전후 해시가
+     다르면 거부·정리. `--lock` 이 잡혀 있으면 거부. `-shm` 은 복사하지 않는다. `-journal` 이 있으면 거부. 원본 옆에 파일을 만들지 않는다.
+   - C5 2단계의 `cp` 안내는 폐기라고 적었다. 서비스 DB 를 사본으로 바꾸는 복구는 도구가 하지 않고, 사람이 원본 세 파일을 함께 보존한 뒤
+     하도록 적었다.
+3. **legacy_check 엄격화** (`report`)
+   - 종료 코드: 0 = 미정리·미반영·HALT·연결 불일치·스키마 누락·알 수 없는 상태 없음(**안전 점검 완료 아님**, 출력 마지막 줄에도 표시),
+     1 = 대조할 것(미정리·미반영·HALT·연결/HALT 불일치), 2 = 거부, 3 = 판단 불가(필수 표·열 누락, 알 수 없는 주문 상태(NULL 포함), kv 손상).
+   - 연결·HALT 불일치: `LINK_MISSING_ORDER`, `LINK_CODE_MISMATCH`, `LINK_BAD_VALUE`, `UNLINKED_OPEN`(새 코드 시작 대조가 HALT),
+     `HALT_ORDER_WITHOUT_KV_HALT`.
+4. **DB 경보 오탐 대책·해제 구분** (`store.py`, `runner.py`, `watchdog.py`, `config.py`)
+   - `DbHealth` 에 종류별 마지막 실패 시각·마지막 잠금 확인 성공·마지막 읽기 성공을 둔다. 감시견은 실패 지속 시간이 30초를 넘어도
+     '지금도 실패 중'(마지막 실패가 `risk.db_fail_recent_s`=60초 안, 쓰기는 그 뒤 잠금 확인 성공 없음, 또는 `store_busy`)일 때만 새로 경보한다.
+     이전 형식 heartbeat 는 이어지는 것으로 본다.
+   - 이미 난 `DB_UNAVAILABLE` 은 잠금 확인 성공만으로 풀지 않는다. 쓰기 실패 기록이 남아 있고 잠금이 잡히면 heartbeat 가 kv
+     `db_write_check` 한 행을 실제로 써(busy 0.2초) 실제 쓰기 성공으로만 지운다.
+   - `RECOVERED:DB_UNAVAILABLE` 메시지에 근거 구분: 실제 쓰기 성공(시각) / 잠금 확인 성공뿐 / 감시견 읽기 정상뿐, 남은 `ORDER_UNVERIFIED`,
+     "계좌 대조는 이 알림으로 확정되지 않음".
+   - 감시견 재시작: 직전 점검이 `max(3×poll, 60초)` 보다 오래전이면 상태 파일의 `read_fail_since` 를 쓰지 않고 다시 센다(item 72 교차 검증의
+     관찰). 이미 경보 중이면 다시 세는 동안에도 유지한다.
+5. **측정 준비** (`measure_db_lock.py`): 합성 DB 생성(`synth`, `<db>.synthetic` 표시 파일), 다른 프로세스 쓰기 잠금 중 probe·write_check·
+   운영 busy 10초 쓰기·감시견식 읽기·Store 열기 지연(`measure`, `--external-lock` 은 systemd 격리 유닛이 잠금을 잡을 때), 작업 사본 시간
+   (`copy-time`). 표시 파일이 없는 DB 는 열지 않고 거부한다. 운영 크기·실제 systemd 잠금 측정 자체는 하지 않았다(2단계 몫).
+
+### 새 시험 `tests/test_item73.py` (25건)
+| 묶음 | 확인 |
+|---|---|
+| `TestDbReadOutageFailClosed` (7) | 읽기 실패 + 기한 경과 → HALT(WAIT 아님), 신규 주문은 DB 를 읽지 않고 차단(`new_order` 가 실패해도 `prepare` 가 None), 3분 동안 신규 주문 0·취소 0. 기한 전 → WAIT + 차단. step 경로(snapshot 없음)도 마지막 행으로 HALT. CANCELING(취소 응답 OK 기록) + 읽기 불가 → 기한 HALT·재취소 0, 재시작 뒤 키움 조회로 DONE·취소 1회 유지. 목록 읽기 실패 → 마지막 목록으로 배경 주기 HALT, heartbeat `order_unverified`, 30초 유예 뒤 `ORDER_UNVERIFIED` 대체 웹훅, DB 복구만으로는 유지, 대조(취소 1회·DONE) 뒤 `RECOVERED`(근거 문구), HALT 는 사람이 풀 때까지 유지·DB 기록. 짧은 기록 실패 → 표시 뒤 다음 감시에서 해제, 경보 없음. 이미 DONE 인 주문의 차단은 깨끗한 목록 읽기로 해제 |
+| `TestDbAlertFalsePositiveAndClearing` (7) | 쓰기 실패 1회 뒤 idle(잠금 확인 성공) → 경보 없음, 잠금 확인 성공이 없으면 경보. 읽기 실패 1회 뒤 idle → 경보 없음, 이전 형식 heartbeat → 경보. 경보 중 잠금 확인만 → 유지(해제 알림 0), 감시견 재시작 뒤 유지, 실제 쓰기 성공 → `RECOVERED`(근거: 실제 쓰기 성공). 감시견 읽기 잠김 경보 해제 근거 "감시견 읽기 정상뿐". 감시견 1시간 정지 뒤 재시작 → 남은 `read_fail_since` 로 바로 경보하지 않음, 경보 중 재시작은 유지. 실제 다른 프로세스 쓰기 잠금으로 쓰기 실패 → 해제 뒤 쓰기 없음 → heartbeat `write_check` 가 실패 기록을 지움. 매매 프로세스 재시작 → `ORDER_UNVERIFIED` 는 재가동 알림의 "복구 아님" |
+| `TestLegacyCopyWithWal` (3) | 비정상 종료(`os._exit`)로 체크포인트 안 된 WAL 이 남은 격리 DB: 원본 폴더 파일 목록·해시 불변(`-wal` 남음, `-shm` 그대로), immutable 원본만 열면 0건, 사본에 최신 행·연결, 사본을 `Store` 가 열어 WAL 에만 있던 값 확인. 락 보유 중 거부, 복사 중 WAL 변경 → 거부·사본 없음·임시 폴더 없음. 원본 `report` 거부 |
+| `TestLegacyReportStrict` (7) | 깨끗한 DB 0 + "안전 점검 완료 아님". 열 누락·kv 없음·알 수 없는 상태(NOT_FOUND·WEIRD·NULL)·kv 손상 → 3. HALT 만 → 1. 연결·HALT 불일치 5종 → 1 |
+| `TestMeasureToolPreparation` (1) | 작은 합성 DB 로 synth·measure(2초 잠금)·copy-time 이 돌고, 표시 파일 없는 DB 는 열지 않고 거부(해시 불변) |
+
+바뀐 기존 시험 2건 (`test_item72_db_outage.TestLegacyCheck`, item 73 지시로 의미가 바뀜):
+- 열 없는 이전 버전 DB: 종료 코드 1 → 3 (`settled_at`·`applied_at` 누락으로 미반영 체결 판정 불가).
+- 원본 옆 `-wal` 이 있으면 `copy` 거부 → 원본·`-wal` 을 바꾸지 않고 사본 생성 (`report` 의 거부는 그대로).
+
+### 남은 한계 (이 단계)
+- DB 읽기 불가는 Store 읽기 메서드 패치로 만들었다. 매매 프로세스 자신의 연결이 열린 WAL DB 에서 다른 연결의 읽기까지 막는 잠금은 잡을 수
+  없다(item 72 와 같은 이유). 실제 손상·권한 오류에서 매매 프로세스가 같은 경로로 가는지는 코드 읽기로만 확인.
+- 매매 프로세스가 한 번도 읽지 못한 주문(마지막 행 없음)은 기한을 알 수 없어 WAIT + 차단(종목 불명이면 모든 종목 차단)이다.
+- `order_unverified` 는 메모리다. 프로세스가 죽으면 사라지고, 그때는 DB 의 미정리 행·시작 대조·감시견의 DB 기반 경보가 막는다.
+- `write_check` 는 kv 에 한 행(`db_write_check`)을 쓴다(주문·원장·HALT 와 무관). 쓰기 실패 기록이 남아 있을 때만 쓴다.
+- 운영 크기 DB·실제 systemd 아래 잠금 지연은 재지 않았다(`measure_db_lock.py` 준비만, 2단계 몫).
+- 실제 외부 채널 사람 수신 확인, 실제 키움 주문 수명주기, Windows 실행: **미검증**.

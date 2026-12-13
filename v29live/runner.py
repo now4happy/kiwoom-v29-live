@@ -117,13 +117,25 @@ class Runner:
                     self._last_err[key] = t
             if should_send:
                 tg_msg = ("⚠️ 오류: " if level == "error" else "") + msg
-                self.alerts.enqueue_or_dispatch(
-                    level, tg_msg, code=code, critical=critical or (level == "error"), dedup_key=dedup_key
-                )
+                try:
+                    self.alerts.enqueue_or_dispatch(
+                        level, tg_msg, code=code, critical=critical or (level == "error"), dedup_key=dedup_key
+                    )
+                except sqlite3.Error as e:
+                    # item 73: 동기 전송 경로(백그라운드 알림 스레드 전)의 DB 기록·읽기 실패가 호출자(HALT 등)를 끝내지 않게
+                    # 한다. 차단은 이미 메모리에 있고, 외부 경보는 감시견(DB_UNAVAILABLE·ORDER_UNVERIFIED) 몫이다.
+                    log_.error("알림 처리 중 DB 오류(알림 일부 실패): %s: %s | %s", type(e).__name__, e, msg[:120])
 
     # ---------- 상태 ----------
     def halts(self):
-        h = dict(self.store.get("halts", {}))
+        """DB 의 HALT + 메모리에만 있는 HALT. item 73: DB 읽기가 실패해도 예외를 내지 않고 마지막으로 읽은 값과 메모리
+        HALT 를 돌려준다 (halt() 가 DB 오류 처리 중에 불려도 차단·알림이 끝까지 가게)."""
+        try:
+            h = dict(self.store.get("halts", {}))
+            self._hb_last_halts = dict(h)
+        except sqlite3.Error as e:
+            log_.error("HALT 목록 DB 읽기 실패(마지막 값·메모리 HALT 사용): %s: %s", type(e).__name__, e)
+            h = dict(getattr(self, "_hb_last_halts", None) or {})
         with self._lock:
             for code, reason in self._unpersisted_halts.items():
                 h.setdefault(code, reason)
@@ -264,6 +276,8 @@ class Runner:
                         self.save(code, None)
                     if oid is not None:
                         linked_order = self.store.order(oid)
+                        if linked_order:
+                            self.broker._remember(linked_order)     # item 73: DB 읽기 실패 때 기한 판정용
                         if linked_order and linked_order.get("state") == "DONE" and linked_order.get("applied_at") is None:
                             self.apply_order_result(
                                 code, oid, int(linked_order.get("filled_qty") or 0),
@@ -798,6 +812,10 @@ class Runner:
     def block_reason(self, code, latest):
         if not latest:
             return "지난 봉(따라잡기 중) 판정이라 보내지 않음"
+        if self.broker is not None:
+            db_block = self.broker.db_block_reason(code)     # item 73: 메모리만 본다 (DB 읽기 불가여도 차단)
+            if db_block:
+                return db_block
         if self.store.get("paused"):
             return "새 주문 멈춤 상태: %s" % self.store.get("paused")
         if self.store.get("day_halt") == self.now().date().isoformat():
@@ -868,6 +886,13 @@ class Runner:
                 halts.setdefault(code, reason)
         db_health = self.store.health.snapshot()
         db_health["store_busy"] = db_busy
+        # item 73: DB 오류로 상태를 확인하지 못한 주문 (메모리). 감시견은 이것이 비어 있다고 보고될 때까지 경보를 유지한다.
+        # 비는 조건은 그 주문의 대조가 DB 읽기·쓰기 오류 없이 키움 조회까지 끝난 것이다 (DB 잠금 해제만으로는 비지 않는다).
+        unverified = self.broker.db_unverified() if self.broker is not None else {}
+        db_health["order_unverified"] = [
+            {"id": k, "code": v.get("code"), "since": v.get("since"), "reason": v.get("reason")}
+            for k, v in sorted(unverified.items(), key=lambda kv: str(kv[0]))]
+        db_health["open_read_fail"] = getattr(self.watcher, "_open_read_fail", None)
         return {
             "pid": os.getpid(),
             "mode": self.mode,
@@ -985,9 +1010,17 @@ class Runner:
         try:
             # item 72 (2단계): 쓰기를 시도하지 않는 동안(미정리 주문 없음·장외)에도 다른 프로세스의 긴 쓰기 잠금이
             # heartbeat(db.probe_fail_since)로 드러나게 한다. 잠금 확인은 0.2초만 기다린다.
-            self.store.probe_write()
+            probed = self.store.probe_write()
         except Exception as e:
+            probed = None
             log_.warning("db write probe error: %s: %s", type(e).__name__, e)
+        try:
+            # item 73: 실패한 쓰기 뒤 쓰기가 없으면(장외·idle) write 실패 기록이 지워지지 않는다. 잠금이 잡히면 실제 쓰기
+            # 한 번(kv db_write_check)으로 확인한다: 경보 해제를 '잠금 확인'이 아닌 '실제 쓰기 성공'으로 구분하기 위해.
+            if probed and self.store.health.snapshot().get("write_fail_since") is not None:
+                self.store.write_check(self.now().isoformat(timespec="seconds"))
+        except Exception as e:
+            log_.warning("db write check error: %s: %s", type(e).__name__, e)
         try:
             self.write_heartbeat(clean_shutdown=False)
         except Exception as e:

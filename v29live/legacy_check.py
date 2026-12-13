@@ -1,32 +1,61 @@
-"""이전 버전 DB 의 미정리 주문 확인 (item 72, 읽기 전용).
+"""이전 버전 DB 의 미정리 주문 확인 (item 72, item 73 에서 WAL 작업 사본·엄격한 판정으로 고침. 읽기 전용).
 
 item 71 이전 버전에서 이미 CANCELING 이던 행은 새 코드가 처음 열 때 `cancel_pending` 열이 기본값 0 으로 붙는다.
 0 은 "취소 결과(정상·거부)가 기록됨"과 구별되지 않으므로, 새 코드는 이런 행을 '취소 상태 불명'으로 보지 않고
 보통의 취소 확인 대기로 다룬다(기한에 HALT). 그래서 즉시 경보를 전제하면 안 되고, 배포 전에 사람이 대조한다.
 
-이 도구는 DB 를 고치지 않는다.
-- copy:   서비스 정지 상태의 원본에서 작업 사본을 만든다 (sqlite 백업 API, 원본은 immutable 읽기 전용으로 열어
-          원본 옆에 -wal/-shm 도 만들지 않는다. 원본 옆에 -wal/-shm 이 있으면 거부).
-- report: 작업 사본을 immutable 읽기 전용으로 열어 미정리 주문·HALT·미반영 체결을 보여 준다.
-          `-wal`/`-shm` 이 옆에 있으면(=실행 중이거나 깨끗이 닫히지 않은 원본일 수 있음) 거부한다.
+이 도구는 원본 DB 를 고치지 않는다.
+- copy:   서비스 정지 상태의 원본에서 작업 사본을 만든다 (item 73).
+          원본 `.db` 와 (있으면) `-wal` 을 sqlite 로 열지 않고 바이트 그대로 임시 폴더에 복사한 뒤, 그 복사본을 sqlite 로
+          열어 WAL 을 반영(체크포인트되지 않은 최신 행 포함)하고 백업 API 로 사본을 만든다. 원본 옆의 `-wal`/`-shm` 은
+          지우거나 고치지 않는다 (`-shm` 은 복사하지 않음: sqlite 가 WAL 에서 다시 만든다). 복사 전후 원본·WAL 해시가
+          다르면(누가 쓰는 중) 거부한다. --lock 을 주면 매매 프로세스 락이 잡혀 있을 때 거부한다.
+          WAL 을 떼고 원본을 immutable 로 열면 체크포인트되지 않은 변경을 놓치므로 그렇게 하지 않는다.
+- report: 작업 사본을 immutable 읽기 전용으로 열어 미정리 주문·HALT·미반영 체결·엔진 연결 불일치·스키마 누락·
+          알 수 없는 주문 상태를 보여 준다. `-wal`/`-shm` 이 옆에 있으면(=원본이거나 copy 로 만들지 않은 사본) 거부한다.
 
-    python3 -X utf8 -m v29live.legacy_check copy --src <원본.db> --dst <작업사본.db>
+    python3 -X utf8 -m v29live.legacy_check copy --src <원본.db> --dst <작업사본.db> [--lock <매매 락 파일>]
     python3 -X utf8 -m v29live.legacy_check report --db <작업사본.db> [--json]
 
-종료 코드(report): 0 = 미정리 주문 없음, 1 = 사람이 계좌와 대조할 행 있음, 2 = 열 수 없음/거부.
+종료 코드(report):
+  0 = 이 사본에 미정리 주문·미반영 체결·HALT·엔진 연결 불일치가 없고, 필수 스키마가 다 있고, 알 수 없는 주문 상태가 없다.
+      **안전 점검 완료가 아니다**: 계좌(미체결·체결·잔고) 대조, 매매·감시견 프로세스 상태, 설정은 보지 않는다.
+  1 = 사람이 계좌와 대조할 것이 있음 (미정리 주문·미반영 체결·HALT·엔진 연결 불일치).
+  2 = 열 수 없음/거부.
+  3 = 판단 불가: 필수 스키마(표·열) 누락 또는 알 수 없는 주문 상태. 0 으로 통과시키지 않는다. 계좌 대조 필수.
 """
 import argparse
+import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import sys
+import tempfile
 
 OPEN_STATES = ("SENDING", "ACCEPTED", "UNKNOWN", "CANCELING", "HALT")
+CLOSED_STATES = ("DONE", "BLOCKED", "REJECTED")
+KNOWN_STATES = OPEN_STATES + CLOSED_STATES
+
+# item 73: 판정에 필요한 열. 없으면 그 판정을 건너뛰지 않고 '판단 불가'(종료 코드 3)로 돌려준다.
+# cancel_pending·cancel_at 은 이전 버전에 없을 수 있다: 그때 CANCELING 은 LEGACY_NO_COLUMN 으로 분류한다(누락 아님).
+REQUIRED_ORDER_COLUMNS = ("id", "code", "side", "qty", "price", "state", "ord_no", "created_at", "filled_qty",
+                          "settled_at", "applied_at")
+REQUIRED_TABLES = ("orders", "kv")
 
 CLASS_LEGACY = "LEGACY_NO_COLUMN"          # cancel_pending 열이 없는 이전 버전 DB 의 CANCELING
 CLASS_ZERO = "CANCELING_PENDING_0"          # 열은 있고 0: 취소 결과 기록됨 또는 이전 버전에서 넘어온 행 (구분 불가)
 CLASS_UNCONFIRMED = "CANCEL_UNCONFIRMED"    # 1: 취소 의도 뒤 결과 미기록 (전송 전 종료·응답 불명·기록 실패)
 CLASS_OPEN = "OPEN"                         # CANCELING 이 아닌 미정리 주문
+
+# 엔진 연결·HALT 불일치 종류 (종료 코드 1)
+LINK_MISSING_ORDER = "LINK_MISSING_ORDER"      # link:<종목> 이 없는 주문을 가리킴
+LINK_CODE_MISMATCH = "LINK_CODE_MISMATCH"      # link:<종목> 이 다른 종목 주문을 가리킴
+LINK_BAD_VALUE = "LINK_BAD_VALUE"              # link 값이 주문 id(정수)·null 이 아님
+UNLINKED_OPEN = "UNLINKED_OPEN"                # 미정리 주문인데 그 종목 link 가 이 주문이 아님 (새 코드 시작 대조가 HALT)
+HALT_ORDER_NO_KV = "HALT_ORDER_WITHOUT_KV_HALT"  # 주문 상태 HALT 인데 kv halts 에 그 종목이 없음
+
+EXIT_OK, EXIT_RECONCILE, EXIT_REFUSE, EXIT_UNDECIDABLE = 0, 1, 2, 3
 
 
 class RefuseError(Exception):
@@ -38,32 +67,102 @@ def _uri(path, immutable):
     return "file:%s?mode=ro%s" % (p, "&immutable=1" if immutable else "")
 
 
-def make_copy(src, dst):
-    """원본을 읽기 전용으로 열어 sqlite 백업 API 로 작업 사본을 만든다. dst 가 이미 있으면 거부."""
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fingerprint(path):
+    if not os.path.exists(path):
+        return None
+    st = os.stat(path)
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": _sha256(path)}
+
+
+def _lock_held(lock_path):
+    from .watchdog import _default_lock_held
+    return _default_lock_held(os.path.abspath(lock_path))
+
+
+def make_copy(src, dst, lock_path=None):
+    """서비스 정지 상태의 원본(.db + 있으면 -wal)에서 WAL 을 반영한 일관된 작업 사본을 만든다. -> 결과 dict.
+
+    원본은 sqlite 로 열지 않는다 (바이트 복사만). 원본 옆의 -wal/-shm 을 지우거나 만들지 않는다. dst 가 있으면 거부."""
+    src = os.path.abspath(src)
+    dst = os.path.abspath(dst)
     if not os.path.isfile(src):
         raise RefuseError("원본 없음: %s" % src)
     if os.path.exists(dst):
         raise RefuseError("작업 사본 경로가 이미 있음 (덮어쓰지 않음): %s" % dst)
-    if os.path.abspath(src) == os.path.abspath(dst):
+    if src == dst:
         raise RefuseError("원본과 사본 경로가 같음")
-    for suffix in ("-wal", "-shm"):
-        if os.path.exists(src + suffix):
-            # 실행 중이거나 깨끗이 닫히지 않은 원본. 이때 원본을 열면 sqlite 가 원본 옆에 파일을 만들거나 고칠 수 있다.
-            raise RefuseError(
-                "%s%s 가 있음: 서비스를 멈춘 뒤 다시 하세요. 멈춘 뒤에도 남아 있으면 원본 .db 와 -wal 을 함께 "
-                "다른 폴더로 복사(cp)하고, 그 복사본을 --src 로 쓰세요 (원본은 열지 않음)" % (os.path.basename(src), suffix))
-    # immutable: 원본에 잠금·-shm·-wal 을 만들지 않고 읽기만 한다 (서비스 정지·-wal 없음을 위에서 확인).
-    s = sqlite3.connect(_uri(src, immutable=True), uri=True, timeout=5)
+    for suffix in ("-wal", "-shm", "-journal"):
+        if dst == src + suffix or os.path.exists(dst + suffix):
+            raise RefuseError("사본 경로 옆에 %s 가 있거나 원본 부속 파일 경로임: %s" % (suffix, dst))
+    dst_dir = os.path.dirname(dst) or "."
+    if not os.path.isdir(dst_dir):
+        raise RefuseError("사본 폴더 없음: %s" % dst_dir)
+    if lock_path and _lock_held(lock_path):
+        raise RefuseError("매매 프로세스 락이 잡혀 있음 (실행 중): 서비스를 멈춘 뒤 다시 하세요: %s" % lock_path)
+    if os.path.exists(src + "-journal"):
+        raise RefuseError("%s-journal 이 있음: 롤백 저널 모드의 미완료 트랜잭션. 사람이 확인하세요" % os.path.basename(src))
+
+    wal = src + "-wal"
+    before = {"db": _fingerprint(src), "wal": _fingerprint(wal), "shm_present": os.path.exists(src + "-shm")}
+    stage = tempfile.mkdtemp(prefix=".v29-legacy-stage-", dir=dst_dir)
     try:
-        d = sqlite3.connect(dst)
+        os.chmod(stage, 0o700)
+        s_db = os.path.join(stage, "stage.db")
+        shutil.copyfile(src, s_db)
+        if before["wal"] is not None:
+            shutil.copyfile(wal, s_db + "-wal")
+        after = {"db": _fingerprint(src), "wal": _fingerprint(wal)}
+        staged = {"db": _sha256(s_db), "wal": _sha256(s_db + "-wal") if before["wal"] else None}
+        changed = [k for k in ("db", "wal") if before[k] != after[k]]
+        if changed or staged["db"] != before["db"]["sha256"] or (
+                before["wal"] is not None and staged["wal"] != before["wal"]["sha256"]):
+            raise RefuseError("복사 중 원본이 바뀜 (%s): 서비스가 아직 쓰고 있다. 정지를 확인한 뒤 다시 하세요"
+                              % (",".join(changed) or "복사본 해시 불일치"))
+        # 임시 복사본을 보통 연결로 연다: sqlite 가 -wal 을 읽어 체크포인트되지 않은 최신 행까지 보인다(복구).
+        sc = sqlite3.connect(s_db, timeout=5)
         try:
-            s.backup(d)
-            d.execute("pragma journal_mode=delete")   # 사본에는 -wal 을 남기지 않는다
+            ok = sc.execute("pragma quick_check").fetchone()[0]
+            if ok != "ok":
+                raise RefuseError("작업 사본 점검 실패 (quick_check=%s): 원본은 그대로 두고 사람이 확인하세요" % ok)
+            d = sqlite3.connect(dst)
+            try:
+                sc.backup(d)
+                d.execute("pragma journal_mode=delete")   # 사본에는 -wal 을 남기지 않는다
+            finally:
+                d.close()
         finally:
-            d.close()
+            sc.close()
+        final = {"db": _fingerprint(src), "wal": _fingerprint(wal)}
+        if final["db"] != before["db"] or final["wal"] != before["wal"]:
+            raise RefuseError("사본을 만드는 동안 원본이 바뀜: 서비스가 실행 중일 수 있다 (사본은 지움)")
+    except BaseException:
+        # 이 호출이 만든 사본만 지운다 (dst 는 시작 때 없었음을 확인했다). 원본·WAL 은 건드리지 않는다.
+        if os.path.exists(dst):
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+        raise
     finally:
-        s.close()
-    return dst
+        shutil.rmtree(stage, ignore_errors=True)
+    return {
+        "src": os.path.basename(src),
+        "dst": dst,
+        "src_sha256": before["db"]["sha256"],
+        "wal_present": before["wal"] is not None,
+        "wal_bytes": before["wal"]["size"] if before["wal"] else 0,
+        "wal_sha256": before["wal"]["sha256"] if before["wal"] else None,
+        "shm_present": before["shm_present"],
+        "dst_sha256": _sha256(dst),
+    }
 
 
 def _open_copy(db):
@@ -71,26 +170,46 @@ def _open_copy(db):
         raise RefuseError("DB 없음: %s" % db)
     for suffix in ("-wal", "-shm"):
         if os.path.exists(db + suffix):
-            raise RefuseError("%s%s 가 있음: 실행 중이거나 깨끗이 닫히지 않은 원본일 수 있다. "
-                              "서비스를 멈추고 copy 로 만든 사본에 쓰세요" % (os.path.basename(db), suffix))
+            raise RefuseError("%s%s 가 있음: 원본이거나 copy 로 만들지 않은 사본이다. immutable 로 열면 WAL 의 최신 변경을 "
+                              "놓칠 수 있다. 서비스를 멈추고 copy 로 만든 사본에 쓰세요" % (os.path.basename(db), suffix))
     return sqlite3.connect(_uri(db, immutable=True), uri=True)
+
+
+def _as_oid(v):
+    if v is None:
+        return None, True
+    if isinstance(v, bool):
+        return None, False
+    if isinstance(v, int):
+        return v, True
+    if isinstance(v, str) and v.strip().isdigit():
+        return int(v), True
+    return None, False
 
 
 def report(db):
     con = _open_copy(db)
     con.row_factory = sqlite3.Row
     try:
-        cols = {r[1] for r in con.execute("pragma table_info(orders)")}
-        if not cols:
+        tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+        if "orders" not in tables:
             raise RefuseError("orders 테이블 없음")
+        schema_missing = ["표 %s" % t for t in REQUIRED_TABLES if t not in tables]
+        cols = {r[1] for r in con.execute("pragma table_info(orders)")}
+        schema_missing += ["orders.%s" % c for c in REQUIRED_ORDER_COLUMNS if c not in cols]
         has_pending = "cancel_pending" in cols
         want = ["id", "code", "side", "qty", "price", "state", "ord_no", "created_at", "submitted_at",
-                "cancel_at", "cancel_pending", "filled_qty", "applied_at", "note"]
+                "cancel_at", "cancel_pending", "filled_qty", "settled_at", "applied_at", "note"]
         sel = ", ".join(c if c in cols else "null as %s" % c for c in want)
+        all_rows = [dict(r) for r in con.execute("select %s from orders order by id" % sel)] if "state" in cols else []
+        by_id = {r["id"]: r for r in all_rows if r.get("id") is not None}
+        unknown_states = [{"id": r["id"], "code": r["code"], "state": r["state"]}
+                          for r in all_rows if r["state"] not in KNOWN_STATES]
         rows = []
-        for r in con.execute("select %s from orders where state in (%s) order by id" % (
-                sel, ",".join("?" * len(OPEN_STATES))), OPEN_STATES):
-            d = dict(r)
+        for d in all_rows:
+            if d["state"] not in OPEN_STATES:
+                continue
+            d = dict(d)
             if d["state"] == "CANCELING":
                 if not has_pending:
                     d["class"] = CLASS_LEGACY
@@ -103,33 +222,80 @@ def report(db):
             rows.append(d)
         unapplied = []
         if "applied_at" in cols and "settled_at" in cols:
-            unapplied = [dict(r) for r in con.execute(
-                "select id, code, side, qty, filled_qty, settled_at from orders "
-                "where state='DONE' and settled_at is not null and applied_at is null order by id")]
-        halts, links = {}, {}
-        has_kv = con.execute("select 1 from sqlite_master where type='table' and name='kv'").fetchone()
-        if has_kv:
+            unapplied = [{"id": r["id"], "code": r["code"], "side": r["side"], "qty": r["qty"],
+                          "filled_qty": r["filled_qty"], "settled_at": r["settled_at"]}
+                         for r in all_rows if r["state"] == "DONE" and r["settled_at"] is not None
+                         and r["applied_at"] is None]
+        halts, links, malformed = {}, {}, []
+        if "kv" in tables:
             for k, v in con.execute("select key, value from kv where key='halts' or key like 'link:%'"):
                 try:
                     val = json.loads(v)
-                except ValueError:
-                    val = v
+                except (TypeError, ValueError):
+                    malformed.append("kv %s 값이 JSON 이 아님" % k)
+                    continue
                 if k == "halts":
-                    halts = val if isinstance(val, dict) else {"?": val}
+                    if isinstance(val, dict):
+                        halts = val
+                    else:
+                        malformed.append("kv halts 가 객체가 아님")
                 else:
                     links[k[len("link:"):]] = val
     finally:
         con.close()
+
+    mismatches = []
+    for code, val in sorted(links.items()):
+        oid, ok = _as_oid(val)
+        if not ok:
+            mismatches.append({"kind": LINK_BAD_VALUE, "code": code, "detail": "link 값 %r" % (val,)})
+        elif oid is not None and oid not in by_id:
+            mismatches.append({"kind": LINK_MISSING_ORDER, "code": code, "detail": "link -> #%s (주문 없음)" % oid})
+        elif oid is not None and by_id[oid]["code"] != code:
+            mismatches.append({"kind": LINK_CODE_MISMATCH, "code": code,
+                               "detail": "link -> #%s (주문 종목 %s)" % (oid, by_id[oid]["code"])})
+    for r in rows:
+        oid, ok = _as_oid(links.get(r["code"]))
+        if not ok or oid != r["id"]:
+            mismatches.append({"kind": UNLINKED_OPEN, "code": r["code"],
+                               "detail": "미정리 주문 #%s 이 엔진 연결(link=%r)과 다름: 새 코드 시작 대조가 그 종목을 HALT"
+                                         % (r["id"], links.get(r["code"]))})
+        if r["state"] == "HALT" and r["code"] not in halts:
+            mismatches.append({"kind": HALT_ORDER_NO_KV, "code": r["code"],
+                               "detail": "주문 #%s 상태 HALT 인데 kv halts 에 종목 없음" % r["id"]})
+    undecidable = bool(schema_missing or unknown_states or malformed)
+    needs_reconcile = bool(rows or unapplied or halts or mismatches)
+    if undecidable:
+        exit_code = EXIT_UNDECIDABLE
+    elif needs_reconcile:
+        exit_code = EXIT_RECONCILE
+    else:
+        exit_code = EXIT_OK
     return {
         "db": os.path.basename(db),
         "has_cancel_pending_column": has_pending,
+        "schema_missing": schema_missing,
+        "malformed": malformed,
+        "unknown_states": unknown_states,
         "open_orders": rows,
         "unapplied_done": unapplied,
         "halts": halts,
         "engine_links": links,
-        "needs_reconcile": bool(rows or unapplied),
+        "link_halt_mismatches": mismatches,
+        "needs_reconcile": needs_reconcile,
+        "undecidable": undecidable,
+        "exit_code": exit_code,
+        "exit_code_meaning": EXIT_MEANING[exit_code],
     }
 
+
+EXIT_MEANING = {
+    EXIT_OK: "이 DB 사본에 미정리 주문·미반영 체결·HALT·엔진 연결 불일치·스키마 누락·알 수 없는 상태가 없음. "
+             "안전 점검 완료 아님 (계좌 대조·프로세스·감시견·설정은 보지 않음)",
+    EXIT_RECONCILE: "사람이 계좌와 대조할 것이 있음",
+    EXIT_REFUSE: "열 수 없음/거부",
+    EXIT_UNDECIDABLE: "판단 불가 (필수 스키마 누락·알 수 없는 주문 상태·kv 손상): 계좌 대조 필수, 0 으로 보지 않음",
+}
 
 GUIDE = {
     CLASS_LEGACY: "이전 버전 CANCELING: 취소 결과 기록 없음. 새 코드는 '취소 상태 불명'으로 보지 않는다 -> 계좌 대조 필수",
@@ -141,6 +307,12 @@ GUIDE = {
 
 def format_text(rep):
     out = ["DB 사본: %s  (cancel_pending 열: %s)" % (rep["db"], "있음" if rep["has_cancel_pending_column"] else "없음=이전 버전")]
+    if rep["schema_missing"]:
+        out.append("필수 스키마 누락 (판단 불가): %s" % ", ".join(rep["schema_missing"]))
+    for m in rep["malformed"]:
+        out.append("kv 손상 (판단 불가): %s" % m)
+    for u in rep["unknown_states"]:
+        out.append("알 수 없는 주문 상태 (판단 불가): #%s %s state=%r" % (u["id"], u["code"], u["state"]))
     if not rep["open_orders"]:
         out.append("미정리 주문 없음")
     for r in rep["open_orders"]:
@@ -154,6 +326,9 @@ def format_text(rep):
             r["id"], r["code"], r["side"], r["filled_qty"], r["qty"], r["settled_at"]))
     out.append("HALT: %s" % (", ".join("%s(%s)" % kv for kv in sorted(rep["halts"].items())) or "없음"))
     out.append("엔진 연결: %s" % (", ".join("%s->#%s" % kv for kv in sorted(rep["engine_links"].items())) or "없음"))
+    for m in rep["link_halt_mismatches"]:
+        out.append("연결·HALT 불일치 [%s] %s: %s" % (m["kind"], m["code"], m["detail"]))
+    out.append("종료 코드 %d: %s" % (rep["exit_code"], rep["exit_code_meaning"]))
     return "\n".join(out)
 
 
@@ -163,21 +338,25 @@ def main(argv=None):
     c = sub.add_parser("copy")
     c.add_argument("--src", required=True)
     c.add_argument("--dst", required=True)
+    c.add_argument("--lock", default=None, help="매매 프로세스 락 파일 (잡혀 있으면 거부)")
     r = sub.add_parser("report")
     r.add_argument("--db", required=True)
     r.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "copy":
-            make_copy(a.src, a.dst)
-            print("작업 사본을 만들었습니다: %s (원본은 바꾸지 않음)" % a.dst)
-            return 0
+            info = make_copy(a.src, a.dst, lock_path=a.lock)
+            print("작업 사본을 만들었습니다: %s (원본·WAL 은 열지도 바꾸지도 않음)" % a.dst)
+            print("원본 sha256=%s  WAL=%s  사본 sha256=%s" % (
+                info["src_sha256"], ("%d바이트 sha256=%s" % (info["wal_bytes"], info["wal_sha256"]))
+                if info["wal_present"] else "없음", info["dst_sha256"]))
+            return EXIT_OK
         rep = report(a.db)
-    except (RefuseError, sqlite3.Error) as e:
+    except (RefuseError, sqlite3.Error, OSError) as e:
         print("거부/오류: %s" % e, file=sys.stderr)
-        return 2
+        return EXIT_REFUSE
     print(json.dumps(rep, ensure_ascii=False, indent=2) if a.json else format_text(rep))
-    return 1 if rep["needs_reconcile"] else 0
+    return rep["exit_code"]
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# 배포 대조 체크리스트 (item 70, item 72 에서 C1·C5·E5 보완)
+# 배포 대조 체크리스트 (item 70, item 72 에서 C1·C5·E5 보완, item 73 에서 C1·C5·E5·E6 보완)
 
 이 문서는 **배포 준비용**이다. 이 문서를 만든 작업에서는 서버 적용·systemd 설치·enable·start·실전 주문을 하지 않았다.
 배포는 사람이 승인을 받은 뒤 한 줄씩 대조하며 진행한다. 칸이 하나라도 비면 배포하지 않는다.
@@ -39,11 +39,29 @@
 
 | # | 항목 | 대조 방법 | 기준 |
 |---|---|---|---|
-| C1 | 기존 v29 DB 백업 | 배포 전 서비스 정지 상태에서 `python3 -X utf8 -m v29live.legacy_check copy --src <db> --dst <백업경로>` (sqlite3 CLI 가 없어도 됨) 또는 `sqlite3 <db> ".backup <백업경로>"`, `sha256sum` 기록 | 백업 해시 기록. **원본은 지우거나 덮지 않는다** |
+| C1 | 기존 v29 DB 백업 (item 73 수정) | 배포 전 **서비스 정지** 상태에서 `python3 -X utf8 -m v29live.legacy_check copy --src <db> --dst <백업경로> --lock <lock_path>` (sqlite3 CLI 가 없어도 됨). 원본 옆에 `-wal` 이 남아 있어도 이 명령 하나로 된다(아래 「WAL 작업 사본」). 출력의 원본·WAL·사본 sha256 을 기록. `sqlite3 <db> ".backup …"` 은 원본을 sqlite 로 열어 원본 옆 파일을 바꿀 수 있으므로 쓰지 않는다 | 백업 해시 기록. **원본·`-wal`·`-shm` 은 지우거나 덮거나 옮기지 않는다** |
 | C2 | 기존 백업 보존 | 이전 백업 디렉터리 목록·해시 | 배포 뒤에도 그대로 남아 있음 (덮어쓰기·정리 금지) |
 | C3 | 매직스플릿 원장·기록장 | 해시만 대조 | v29 배포 전후 해시 같음 (v29 는 이 파일들을 열지 않음) |
 | C4 | 스키마 마이그레이션 | 새 코드는 `orders`·`alerts` 열을 무손실 추가 | 백업(C1) 뒤에만 새 코드로 시작 |
-| C5 | **이전 버전 미정리 주문** (item 72) | 아래 「C5 절차」: 작업 사본에서 `legacy_check report` → 계좌와 대조 | 미정리 주문 0건, 또는 남은 행마다 계좌 대조 결과를 비공개 기록에 남김. 대조 전에는 새 코드로 시작하지 않는다 |
+| C5 | **이전 버전 미정리 주문** (item 72, item 73 수정) | 아래 「C5 절차」: 작업 사본에서 `legacy_check report` → 계좌와 대조 | 종료 코드 0, 또는 1 이면 남은 행마다 계좌 대조 결과를 비공개 기록에 남김. **3(판단 불가)이면 시작하지 않고 계좌 전체 대조 뒤 사람이 결정**. 대조 전에는 새 코드로 시작하지 않는다 |
+
+### WAL 작업 사본 (item 73) — C1·C5 공통
+
+**고치기 전 절차는 쓰지 않는다.** item 72 의 C5 2단계는 "정지 뒤에도 `-wal` 이 남으면 원본 `.db` 와 `-wal` 을 다른 폴더로 `cp`
+해서 그 복사본을 `--src` 로 쓰라"고 했지만, 그때의 `copy` 는 입력 옆에 `-wal` 이 있으면 거부했으므로 그 안내대로 하면 다시
+거부됐다(모순). 또 `-wal` 을 떼고(지우거나 빼고) `.db` 만 immutable 로 열면 체크포인트되지 않은 최신 변경(마지막 주문·취소
+기록)을 놓친다. 그래서:
+
+- `-wal` 을 **지우지 않는다**. 원본 `.db`·`-wal`·`-shm` 을 옮기거나 이름을 바꾸지 않는다. 손으로 `cp` 하지 않는다.
+- `copy` 가 하는 일: (1) `--lock` 이 잡혀 있으면(매매 프로세스 실행 중) 거부, (2) 원본 `.db` 와 `-wal` 을 sqlite 로 열지 않고
+  바이트 그대로 사본 폴더 안의 임시 폴더로 복사(`-shm` 은 복사하지 않음), (3) 복사 전후 원본·`-wal` 해시가 다르면(누가 쓰는
+  중) 거부하고 만든 것을 지움, (4) 임시 복사본을 sqlite 로 열어 WAL 을 반영(체크포인트 안 된 행 포함)·`quick_check`, (5) 백업 API
+  로 `--dst` 에 rollback 저널 모드 사본(옆에 `-wal` 없음)을 만들고 임시 폴더를 지움. 원본 옆에는 아무 파일도 생기지 않는다.
+- 시험: `tests/test_item73.py` `TestLegacyCopyWithWal` — 비정상 종료로 체크포인트되지 않은 WAL 이 남은 격리 DB 에서 원본·WAL·`-shm`
+  해시 불변, immutable 로 원본만 열면 최신 행 0건(위험 시연), 사본에는 최신 행 있음, 사본을 새 코드 `Store` 가 그대로 열 수 있음.
+- **복구(서비스 DB 를 사본으로 바꾸기)는 이 도구가 하지 않는다.** 필요하면 사람이 서비스 정지 상태에서 원본 `.db`·`-wal`·`-shm`
+  세 파일을 **함께** 보존 폴더로 옮겨(지우지 않음) 보관한 뒤 사본을 DB 경로에 둔다. 세 파일을 따로 떼어 놓지 않는다
+  (`-wal` 없이 `.db` 만 남기면 최신 변경이 사라진다). 이 단계는 승인 뒤 사람이 하고 해시를 기록한다.
 
 ### C5 절차 — 이전 버전에서 CANCELING 이던 행 (item 72)
 
@@ -56,14 +74,21 @@ HALT 한다. 감시견 `CANCEL_UNCONFIRMED` 경보도 나가지 않는다(`cance
 (`cancel_pending` 을 1 로 바꾸는 등의 수정 금지. 도구도 고치는 기능이 없다).
 
 1. 매매 서비스를 멈춘다(배포 절차의 정지 단계). 감시견은 그대로 둬도 된다(읽기만 함).
-2. C1 로 원본을 백업하고 해시를 기록한다. 원본 옆에 `<db>-wal`/`<db>-shm` 이 남아 있으면 `copy` 가 거부한다:
-   정지가 끝났는지 확인하고, 그래도 남아 있으면 원본 `.db` 와 `-wal` 을 함께 다른 폴더로 `cp` 한 뒤 그 복사본을 `--src` 로 쓴다
-   (원본을 sqlite 로 열지 않는다).
-3. 작업 사본을 만든다 (원본은 immutable 읽기 전용으로만 열림, 원본 옆에 파일을 만들지 않음, 사본이 이미 있으면 거부):
-   `python3 -X utf8 -m v29live.legacy_check copy --src <원본.db> --dst <작업폴더>/v29-work.db`
+2. C1 로 원본을 백업하고 해시를 기록한다. 원본 옆에 `<db>-wal`/`<db>-shm` 이 남아 있어도 `-wal` 을 지우거나 손으로 복사하지
+   않는다 (item 72 의 "`cp` 한 복사본을 `--src` 로" 안내는 **폐기**: 위 「WAL 작업 사본」).
+3. 작업 사본을 만든다 (원본·`-wal` 은 sqlite 로 열지 않고 바이트 복사만, 원본 옆에 파일을 만들지 않음, 사본이 이미 있으면 거부):
+   `python3 -X utf8 -m v29live.legacy_check copy --src <원본.db> --dst <작업폴더>/v29-work.db --lock <lock_path>`
 4. 사본에서 미정리 주문을 본다 (사본도 immutable 로 열어 바꾸지 않음):
    `python3 -X utf8 -m v29live.legacy_check report --db <작업폴더>/v29-work.db`
-   종료 코드 0 = 미정리 주문·미반영 체결 없음 → 5단계 생략. 1 = 대조할 행 있음. 2 = 거부/열 수 없음.
+   종료 코드 (item 73):
+   - 0 = 이 사본에 미정리 주문·미반영 체결·HALT·엔진 연결 불일치·필수 스키마 누락·알 수 없는 주문 상태가 **없다**는 뜻뿐이다.
+     **안전 점검 완료가 아니다**: 계좌(미체결·체결·잔고), 매매·감시견 프로세스, 설정은 보지 않는다. 0 이어도 B·D·E 를 그대로 한다.
+   - 1 = 대조할 것 있음 (미정리 주문·미반영 체결·HALT·엔진 연결/HALT 불일치 `LINK_MISSING_ORDER`·`LINK_CODE_MISMATCH`·
+     `LINK_BAD_VALUE`·`UNLINKED_OPEN`·`HALT_ORDER_WITHOUT_KV_HALT`).
+   - 2 = 거부/열 수 없음 (사본 옆에 `-wal`/`-shm` 이 있는 등).
+   - 3 = **판단 불가**: 필수 스키마 누락(`kv` 표, `orders` 의 `id·code·side·qty·price·state·ord_no·created_at·filled_qty·
+     settled_at·applied_at` 열), 알 수 없는 주문 상태(`SENDING·ACCEPTED·UNKNOWN·CANCELING·HALT·DONE·BLOCKED·REJECTED` 밖,
+     `NULL` 포함), `kv` 손상. 이 경우 그 판정을 건너뛰고 0 을 내지 않는다. 새 코드로 시작하지 않고 계좌 전체를 대조한다.
    분류: `LEGACY_NO_COLUMN`(열 없는 이전 DB 의 CANCELING), `CANCELING_PENDING_0`(열은 있고 0: 결과 기록됨 또는
    이전 버전에서 넘어온 행, DB 만으로 구분 불가), `CANCEL_UNCONFIRMED`(1: 결과 미기록), `OPEN`(그 밖의 미정리 주문).
    미반영 체결(`DONE` 인데 `applied_at` 없음)·HALT·엔진 연결(`link:<종목>`)도 같이 나온다.
@@ -102,7 +127,8 @@ HALT 한다. 감시견 `CANCEL_UNCONFIRMED` 경보도 나가지 않는다(`cance
 | E1 | 감시견 점검 | `--watchdog-status` (읽기 전용): `process.state=RUNNING`, `incidents=[]`, `fallback_receipt.ok=true`, `deploy_warnings=[]` |
 | E2 | 시작 알림 | 텔레그램 "v29 시작" 수신, 감시견 PROBE 가 대체 채널에 도착 |
 | E3 | 시작 대조 | HALT 종목 없음 (있으면 사유 확인 전 해제 금지) |
-| E5 | DB 장애 경보 (item 72) | `DB_UNAVAILABLE` 은 감시견이 DB 를 못 읽거나(배타 잠금 `db_unavailable_alert_s`=30초 이상·손상·권한·파일 없음) 매매 프로세스가 DB 쓰기 실패·쓰기 잠금 확인 실패(heartbeat 주기마다 0.2초 `BEGIN IMMEDIATE`→`ROLLBACK`, 데이터 변경 없음)를 30초 넘게 보고할 때, 또는 매매 프로세스가 시작 중 DB 오류로 죽었을 때(heartbeat `phase=start_failed`, 바로) 나간다. 이 동안 감시견은 주문 상태를 볼 수 없다. 받으면 계좌에서 미체결을 직접 확인 |
+| E5 | DB 장애 경보 (item 72, item 73 보완) | `DB_UNAVAILABLE` 은 감시견이 DB 를 못 읽거나(배타 잠금 `db_unavailable_alert_s`=30초 이상·손상·권한·파일 없음) 매매 프로세스가 DB 쓰기 실패·쓰기 잠금 확인 실패(heartbeat 주기마다 0.2초 `BEGIN IMMEDIATE`→`ROLLBACK`, 데이터 변경 없음)를 30초 넘게 보고할 때, 또는 매매 프로세스가 시작 중 DB 오류로 죽었을 때(heartbeat `phase=start_failed`, 바로) 나간다. 이 동안 감시견은 주문 상태를 볼 수 없다. 받으면 계좌에서 미체결을 직접 확인. item 73: 실패 한 번 뒤 그 종류의 시도가 없는 상태(장외·idle, 마지막 실패가 `db_fail_recent_s`=60초보다 오래되고 쓰기는 그 뒤 잠금 확인 성공)는 새 경보를 내지 않는다(오탐 방지). 이미 난 경보는 잠금 확인 성공만으로 풀지 않고 실제 쓰기 성공(heartbeat 가 kv `db_write_check` 한 행을 씀)으로만 푼다. `RECOVERED:DB_UNAVAILABLE` 에는 근거(실제 쓰기 성공 / 잠금 확인뿐 / 감시견 읽기 정상뿐)와 "계좌 대조는 이 알림으로 확정되지 않음"이 붙는다 |
+| E6 | DB 확인 불가 주문 (item 73) | `ORDER_UNVERIFIED` 는 매매 프로세스가 DB 오류(읽기 포함)로 주문 상태를 확인하지 못했다고 heartbeat(`db.order_unverified`)로 보고한 것이 `db_unavailable_alert_s`(30초) 넘게 이어질 때 나간다. 그 동안 그 종목 신규 주문은 DB 를 읽지 않고(메모리) 막히고, 기한이 지나면 마지막으로 읽은 주문 행으로 HALT 한다(취소는 보내지 않음). DB 잠금 해제·감시견 읽기 정상만으로는 풀리지 않고, 매매 프로세스가 그 주문을 DB 오류 없이 키움 조회로 다시 대조해야 풀린다(`RECOVERED:ORDER_UNVERIFIED` 에 근거 표기). 매매 프로세스가 재시작되면 메모리 목록이 사라지므로 재가동 알림에 "해제(복구 아님)"로 나온다: 시작 대조·HALT 를 직접 확인 |
 | E4 | 재시작 알림 의미 | `PROCESS_RESTARTED`·`RECOVERED:*`·`CLEARED:*` 알림은 **주문 정합성을 확정하지 않는다**. 받으면 미정리 주문·HALT·잔고를 직접 대조 |
 
 상주 감시견이 도는 동안에는 `--watchdog-once` 를 쓰지 않는다 (같은 상태 파일을 쓰고 알림을 보냄). 수동 점검은 `--watchdog-status`.

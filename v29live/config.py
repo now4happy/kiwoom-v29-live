@@ -37,6 +37,7 @@ DEFAULTS = {
              "alert_fallback_webhook": "", "alert_fallback_log_path": "",
              "heartbeat_interval_s": 5, "heartbeat_stale_s": 30,
              "watchdog_poll_s": 10, "watchdog_alert_cooldown_s": 120, "db_unavailable_alert_s": 30,
+             "db_fail_recent_s": 60,
              "watchdog_ping_url": "", "watchdog_ping_interval_s": 60, "watchdog_stale_s": 120,
              "expect_watchdog": None, "fallback_probe_interval_s": 21600,
              "fallback_receipt_max_age_h": 168, "allow_real_without_fallback_webhook": False},
@@ -141,7 +142,7 @@ def validate(c):
         raise ConfigError("risk.daily_loss_limit_krw 또는 daily_loss_limit_pct 중 하나는 있어야 합니다")
     for k in ("watch_interval_s", "order_cancel_after_s", "quote_error_cancel_after_s",
               "unknown_order_timeout_s", "cancel_wait_timeout_s", "query_failure_alert_s",
-              "heartbeat_interval_s", "heartbeat_stale_s", "watchdog_poll_s", "db_unavailable_alert_s"):
+              "heartbeat_interval_s", "heartbeat_stale_s", "watchdog_poll_s", "db_unavailable_alert_s", "db_fail_recent_s"):
         try:
             v = float(r.get(k))
         except (TypeError, ValueError):

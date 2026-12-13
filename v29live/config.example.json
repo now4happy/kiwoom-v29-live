@@ -48,6 +48,7 @@
     "watchdog_poll_s": 10,
     "watchdog_alert_cooldown_s": 120,
     "db_unavailable_alert_s": 30,
+    "db_fail_recent_s": 60,
     "watchdog_ping_url": "",
     "watchdog_ping_interval_s": 60,
     "watchdog_stale_s": 120,

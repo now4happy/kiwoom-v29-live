@@ -159,6 +159,10 @@ def _atomic_write_json(path, data):
 PROCESS_KEYS = ("PROCESS_DOWN", "PROCESS_HANG")
 WATCHDOG_OWN_KEYS = ("FALLBACK_OUTAGE", "DEADMAN_PING_FAIL")
 DB_KEY = "DB_UNAVAILABLE"
+# item 73: 매매 프로세스가 DB 오류로 상태를 확인하지 못한 주문 (heartbeat db.order_unverified). 신규 주문은 메모리에서 막혀
+# 있다. DB 잠금 해제·감시견 읽기 정상만으로는 해제하지 않고, 매매 프로세스가 그 주문을 DB 오류 없이 다시 대조했다고
+# 보고할 때(목록이 빔)만 해제한다.
+UNVERIFIED_KEY = "ORDER_UNVERIFIED"
 RECOVERY_DISCLAIMER = "이 알림은 프로세스 재가동이나 주문 정합성을 확정하지 않습니다"
 
 
@@ -214,6 +218,10 @@ class Watchdog:
         # item 72: DB 잠금·쓰기 실패가 이 시간 넘게 이어지면 DB_UNAVAILABLE. 매매 프로세스의 쓰기 실패 1회는 이미
         # busy timeout(10초)만큼 잠겨 있었다는 뜻이다. 잠금이 아닌 읽기 오류(손상·권한·파일 없음)는 바로 알린다.
         self.db_unavailable_alert_s = float(r.get("db_unavailable_alert_s", 30))
+        # item 73: 매매 프로세스 보고의 실패가 '지금도' 이어지는지 보는 창. 마지막 실패가 이보다 오래됐고(쓰기는 그 뒤
+        # 잠금 확인 성공도 있고) 아직 경보 전이면 새 경보를 내지 않는다 (실패 한 번 뒤 시도가 없는 idle 오탐 방지).
+        # 이미 경보 중이면 실패 기록이 실제 성공으로 지워질 때까지 유지한다 (잠금 확인만으로 해제하지 않음).
+        self.db_fail_recent_s = float(r.get("db_fail_recent_s", max(60.0, 2.0 * self.db_unavailable_alert_s)))
         self.poll_s = float(r.get("watchdog_poll_s", 10))
         self.cooldown_s = float(r.get("watchdog_alert_cooldown_s", 120))
         self.fallback_webhook = str(r.get("alert_fallback_webhook") or "").strip()
@@ -525,16 +533,26 @@ class Watchdog:
                 "halts": sorted(db["halts"] or {}),
             }
         else:
+            # item 73: 감시견이 멈췄다 다시 뜬 경우 상태 파일의 read_fail_since 는 관측하지 않은 공백을 포함한다.
+            # 그대로 쓰면 재시작 직후 짧은 잠금도 바로 경보(오탐)가 되므로, 직전 점검이 오래전이면 지금부터 다시 센다.
+            # 이미 경보 중이면(아래 already_db_active) 다시 세는 동안에도 경보를 유지한다.
+            prev_beat = (self._state.get("watchdog") or {}).get("epoch")
+            gap_limit = max(3.0 * self.poll_s, 60.0)
+            if (st.get("read_fail_since") is not None and prev_beat is not None
+                    and now_epoch - float(prev_beat) > gap_limit):
+                st["read_fail_since"] = None
             if st.get("read_fail_since") is None:
                 st["read_fail_since"] = now_epoch
             elapsed = now_epoch - float(st["read_fail_since"])
+            already_db_active = DB_KEY in (self._state.get("active") or {})
             if vanished:
                 reasons.append("감시견이 읽던 DB 파일이 없어짐 (%s)" % os.path.basename(self.db_path))
             elif db.get("db_error"):
                 reasons.append("감시견 DB 읽기 오류 %.0f초째: %s" % (elapsed, db["db_error"]))
-            elif elapsed >= self.db_unavailable_alert_s:
+            elif elapsed >= self.db_unavailable_alert_s or already_db_active:
                 reasons.append("감시견 DB 읽기 잠김 %.0f초째 (한도 %.0f초)" % (elapsed, self.db_unavailable_alert_s))
         hdb = (hb or {}).get("db") if use_hb else None
+        already_active = DB_KEY in (self._state.get("active") or {})
         if isinstance(hdb, dict):
             for kind, label in (("write", "쓰기"), ("read", "읽기"), ("probe", "쓰기 잠금 확인")):
                 since = hdb.get(kind + "_fail_since")
@@ -544,9 +562,14 @@ class Watchdog:
                     elapsed = now_epoch - float(since)
                 except (TypeError, ValueError):
                     continue
-                if elapsed >= self.db_unavailable_alert_s:
-                    reasons.append("매매 프로세스 DB %s 실패 %.0f초째 (%d회, 마지막 오류 %s)" % (
-                        label, elapsed, int(hdb.get(kind + "_fail_count") or 0), hdb.get("last_error") or "-"))
+                if elapsed < self.db_unavailable_alert_s:
+                    continue
+                ongoing, note = self._db_fail_ongoing(hdb, kind, now_epoch)
+                if not ongoing and not already_active:
+                    continue
+                reasons.append("매매 프로세스 DB %s 실패 %.0f초째 (%d회, 마지막 오류 %s%s)" % (
+                    label, elapsed, int(hdb.get(kind + "_fail_count") or 0), hdb.get("last_error") or "-",
+                    "" if ongoing else "; " + note))
         if start_failed_hb is not None:
             sdb = start_failed_hb.get("db") if isinstance(start_failed_hb.get("db"), dict) else {}
             reasons.append("매매 프로세스가 시작 중 DB 오류로 종료 (pid=%s, %s, 시작 시각 %s). 재시작해도 같은 오류면 "
@@ -556,6 +579,9 @@ class Watchdog:
                                start_failed_hb.get("started_at") or "-"))
         if not reasons:
             return None, readable
+        if st.get("episode_started") is None:
+            # 경보 해제 때 '경보 뒤 실제 쓰기 성공'을 가리는 기준 (해제·대체될 때 지운다)
+            st["episode_started"] = now_epoch
         last = st.get("last_ok") or {}
         tail = ("마지막 정상 읽기 %s: 미정리 주문 %s건, 취소 결과 미확정 %s건, HALT %s" % (
             last.get("at"), last.get("open_orders", "-"), last.get("cancel_unconfirmed", "-"),
@@ -568,6 +594,54 @@ class Watchdog:
                    "신규 주문·취소를 보내지 못한다. 계좌에서 미체결·체결을 직접 확인하세요" % ("; ".join(reasons), tail),
         }
         return inc, readable
+
+    def _db_fail_ongoing(self, hdb, kind, now_epoch):
+        """item 73: heartbeat 의 DB 실패가 지금도 이어지는가. -> (ongoing, 아니라면 설명).
+
+        이전 형식 heartbeat(마지막 실패 시각 없음)는 이어지는 것으로 본다. Store 잠금이 붙잡혀 있으면(store_busy) 이어지는 것."""
+        last = hdb.get(kind + "_last_fail_at")
+        if last is None or hdb.get("store_busy"):
+            return True, ""
+        try:
+            age = now_epoch - float(last)
+        except (TypeError, ValueError):
+            return True, ""
+        if age <= self.db_fail_recent_s:
+            return True, ""
+        if kind == "write":
+            probe_ok = hdb.get("last_probe_ok_at")
+            if probe_ok is None or float(probe_ok) < float(last):
+                return True, ""
+            return False, "마지막 쓰기 실패 %.0f초 전, 그 뒤 쓰기 잠금 확인은 성공했지만 실제 쓰기 성공은 아직 없음" % age
+        return False, "마지막 실패 %.0f초 전, 그 뒤 같은 종류의 시도 없음" % age
+
+    def _unverified_incident(self, hb, use_hb, now_epoch):
+        """item 73: 매매 프로세스가 DB 오류로 상태를 확인하지 못한 주문 (heartbeat db.order_unverified)."""
+        hdb = (hb or {}).get("db") if use_hb else None
+        items = (hdb or {}).get("order_unverified") if isinstance(hdb, dict) else None
+        if not items:
+            return None
+        already = UNVERIFIED_KEY in (self._state.get("active") or {})
+        oldest = None
+        for it in items:
+            dt = _parse_ts((it or {}).get("since"))
+            if dt is not None and (oldest is None or dt.timestamp() < oldest):
+                oldest = dt.timestamp()
+        age = None if oldest is None else now_epoch - oldest
+        # 한 번의 짧은 잠금으로 생긴 표시는 다음 감시에서 지워진다: DB 장애와 같은 기준 시간을 넘길 때만 새로 알린다.
+        if not already and age is not None and age < self.db_unavailable_alert_s:
+            return None
+        sample = items[0] or {}
+        return {
+            "kind": UNVERIFIED_KEY,
+            "key": UNVERIFIED_KEY,
+            "severity": "critical",
+            "msg": "DB 오류로 주문 상태 확인 불가 %d건: #%s(%s) %s부터 (%s). 매매 프로세스는 이 종목 신규 주문을 막고 있다. "
+                   "DB 가 풀려도 매매 프로세스가 그 주문을 다시 대조했다고 보고하기 전에는 이 경보를 해제하지 않는다. "
+                   "계좌에서 미체결·체결을 직접 확인하세요" % (
+                       len(items), sample.get("id"), sample.get("code") or "-", sample.get("since") or "-",
+                       sample.get("reason") or "-"),
+        }
 
     def detect(self, now=None):
         now_dt = now or self.now()
@@ -726,6 +800,9 @@ class Watchdog:
         db_inc, db_readable = self._db_unavailable(db, hb, hb_fresh, now_dt, start_failed_hb=start_failed_hb)
         if db_inc is not None:
             incidents.append(db_inc)
+        unv_inc = self._unverified_incident(hb, hb_fresh, now_epoch)
+        if unv_inc is not None:
+            incidents.append(unv_inc)
 
         # 3) 키움 조회 장애 및 시세 루프 정지 감지
         # 시작 중이면 heartbeat 는 이전 프로세스 것이므로 시세 루프 판단에 쓰지 않는다.
@@ -866,6 +943,7 @@ class Watchdog:
                 "db_error": db.get("db_error"),
                 "readable": db_readable,
                 "halts": db["halts"],
+                "trader_db": dict((hb or {}).get("db") or {}) if hb_fresh else None,
             },
         }
 
@@ -1049,6 +1127,9 @@ class Watchdog:
                 msg = "감지 조건 해소 관측: %s (같은 프로세스 pid=%s, %d회 연속 확인). %s — 미정리 주문 %d건, HALT %d종목." % (
                     old_key, report["process"]["pid"], seen, RECOVERY_DISCLAIMER,
                     db["open_orders"], len(db["halts"] or {}))
+                evidence = self._recovery_evidence(old_key, db)
+                if evidence:
+                    msg += " " + evidence
             else:
                 kind = "CLEARED:" + old_key
                 msg = "중단 경보 해제: 정상 종료 기록(clean_shutdown)과 미정리 주문 0건 확인. 프로세스는 실행 중이 아님 (%s)." % (
@@ -1058,6 +1139,8 @@ class Watchdog:
             active.pop(old_key, None)
             self._state["last_notified"].pop(old_key, None)
             clearing.pop(old_key, None)
+        if DB_KEY not in active:
+            self._state.setdefault("db", {})["episode_started"] = None
 
         ping_err = self._maybe_ping(now_dt) if ping else None
         self._beat_self(now_dt)
@@ -1066,6 +1149,29 @@ class Watchdog:
         report["lifecycle"] = lifecycle[0] if lifecycle else None
         report["ping_error"] = ping_err
         return report
+
+    def _recovery_evidence(self, key, db):
+        """item 73: DB 관련 경보 해제의 근거를 구분해 적는다. 감시견은 계좌를 조회하지 않으므로 계좌 대조는 확정하지 않는다."""
+        if key not in (DB_KEY, UNVERIFIED_KEY):
+            return ""
+        tdb = db.get("trader_db") or {}
+        parts = []
+        if key == DB_KEY:
+            ep = (self._state.get("db") or {}).get("episode_started")
+            wok = tdb.get("last_write_ok_at")
+            if wok is not None and (ep is None or float(wok) >= float(ep)):
+                parts.append("근거: 감시견 읽기 정상 + 매매 프로세스 실제 DB 쓰기 성공 (%s)" % datetime.fromtimestamp(
+                    float(wok), KST).isoformat(timespec="seconds"))
+            elif tdb.get("last_probe_ok_at") is not None:
+                parts.append("근거: 감시견 읽기 정상 + 쓰기 잠금 확인 성공뿐 (경보 뒤 실제 쓰기 성공은 관측 안 됨)")
+            else:
+                parts.append("근거: 감시견 읽기 정상뿐 (매매 프로세스 쓰기 확인 없음)")
+            if tdb.get("order_unverified"):
+                parts.append("상태 확인 불가 주문 %d건 남음 (ORDER_UNVERIFIED 유지)" % len(tdb["order_unverified"]))
+        else:
+            parts.append("근거: 매매 프로세스가 해당 주문을 DB 읽기·쓰기 오류 없이 키움 조회로 다시 대조했다고 보고")
+        parts.append("계좌 대조는 이 알림으로 확정되지 않음 (계좌 미체결·체결·잔고는 직접 확인)")
+        return "; ".join(parts) + "."
 
     @staticmethod
     def _clear_decision(key, proc_state, restarted, current_keys, db_readable=True):

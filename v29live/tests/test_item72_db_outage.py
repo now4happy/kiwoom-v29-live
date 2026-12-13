@@ -466,7 +466,9 @@ class TestLegacyCheck(unittest.TestCase):
         self.assertEqual([r["class"] for r in rep["open_orders"]], [LC.CLASS_LEGACY])
         self.assertTrue(rep["needs_reconcile"])
         self.assertEqual(rep["engine_links"], {"475050": 1})
-        self.assertEqual(LC.main(["report", "--db", dst]), 1)
+        # item 73: 이 이전 버전 DB 에는 settled_at·applied_at 열이 없어 미반영 체결을 판정할 수 없다 -> 1 이 아니라 3(판단 불가).
+        self.assertEqual(rep["schema_missing"], ["orders.settled_at", "orders.applied_at"])
+        self.assertEqual(LC.main(["report", "--db", dst]), LC.EXIT_UNDECIDABLE)
 
     def test_migrated_db_rows_are_flagged_by_pending_value(self):
         src = self.legacy_db()
@@ -486,8 +488,11 @@ class TestLegacyCheck(unittest.TestCase):
         with self.assertRaises(LC.RefuseError):
             LC.make_copy(src, dst)                 # 덮어쓰지 않음
         open(src + "-wal", "wb").close()
-        with self.assertRaises(LC.RefuseError):
-            LC.make_copy(src, os.path.join(self.dir, "other.db"))
+        # item 73: 원본 옆 -wal 은 거부하지 않고 원본을 열지 않은 채 함께 복사해 반영한다 (원본·-wal 그대로).
+        wal_before = _sha(src + "-wal")
+        LC.make_copy(src, os.path.join(self.dir, "other.db"))
+        self.assertEqual(_sha(src + "-wal"), wal_before)
+        self.assertFalse(os.path.exists(src + "-shm"))
         with self.assertRaises(LC.RefuseError):
             LC.report(src)
         self.assertEqual(LC.main(["report", "--db", src]), 2)
