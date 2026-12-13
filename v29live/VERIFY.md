@@ -1590,3 +1590,109 @@ OK (skipped=1)
 - 실제 외부 경보(텔레그램·대체 웹훅·dead-man ping)의 사람 수신: 여전히 **미검증**.
 - 운영 systemd 동작(시스템 매니저에서의 실제 설치·`Restart=`·`RestartPreventExitStatus=2 3`·`WatchdogSec`·`OnFailure`·`ProtectSystem=full`·감시견 락 경합): 여전히 **미검증**.
 - 실제 키움 접수·부분체결·취소·취소 확인 수명주기(모의·실전): 여전히 **미검증**.
+
+## item 78 — 서버 설치 준비 (2026-12-14 KST, 1/2단계: 설치와 기록)
+
+풀이님 승인 범위 = **설치 준비까지**. 서비스 시작·enable·실전 주문·`mode=real`·실전 계좌 조회·텔레그램/웹훅 전송·`--watchdog-once`·
+`--fallback-test` 는 하지 않았다. 독립 검증과 push 는 다음 단계(2/2) 몫이다. 계좌번호·키 내용·토큰·웹훅 주소는 적지 않는다.
+서비스 사용자 계정 이름은 공개 저장소라 `<서비스 사용자>` 로 적는다 (키 파일을 소유한 기존 운영 계정. 새 사용자는 만들지 않았다).
+
+### 0. 설치 전 상태 (읽기만 함, 2026-12-13T19:49Z)
+
+- `/opt/kiwoom-v29-live`, `/etc/kiwoom-v29-live`, `/var/lib/kiwoom-v29-live`: **없음**.
+- `/etc/systemd/system/kiwoom-v29-live{,-watchdog,-alert@}.service`: **없음**. `/etc/systemd/system`·`/lib/systemd/system` 에 `kiwoom` 이름 유닛 없음.
+- 이름에 `kiwoom`·`v29` 가 들어간 계정 없음.
+- 운영 v29 DB(`v29live*.db*`): 서버에 없음 (예전 작업의 시험용 임시 폴더 사본만 있음) → **백업할 기존 DB 없음**(C1·C2·C5 해당 없음, 기존 백업 무변경).
+- 실행 중 서비스 38개(빗썸·매직스플릿 텔레그램·메리츠·토스·bot-office·bot-updater 등), 타이머 24개 목록을 기록해 두고 설치 뒤 비교 → **같음**(아래 4절).
+- daemon-reload 전에 `NeedDaemonReload=yes` 인 서비스·타이머 유닛 없음 확인 (reload 가 다른 유닛의 미반영 변경을 끌어들이지 않음).
+
+### 1. 배포본 (DEPLOY.md 1.1·1.2·1.3)
+
+```text
+sudo install -d -o <서비스 사용자> -g <서비스 사용자> -m 0755 /opt/kiwoom-v29-live
+git clone --no-checkout -q <서버의 저장소 체크아웃> /opt/kiwoom-v29-live      # <서비스 사용자> 로
+git checkout -q --detach 6af867017cd75a1fa1af5cc72ad3214390c23865
+git rev-parse HEAD             → 6af867017cd75a1fa1af5cc72ad3214390c23865
+git status --porcelain         → (출력 없음)
+git merge-base --is-ancestor 6a1ef2b40508cab04792310d0531da126263f355 HEAD → ancestor-ok
+git diff --stat 6a1ef2b4… HEAD -- . ':(exclude)*.md' → (출력 없음)
+sha256sum v29live/engine_v29.py → b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3
+sha256sum -c <DEPLOY.md 1.2 표 22줄>  → 22개 모두 OK (종료 0)
+```
+
+- 시험 (A3, 배포 경로, Python 3.10.12, `PYTHONDONTWRITEBYTECODE=1`): `python3 -X utf8 -m unittest discover -s v29live/tests -t .` →
+  `Ran 312 tests in 388.605s` / `OK (skipped=1)` (건너뜀은 `V29_REPRO_CSV` 미설정 재현 시험). 시험의 외부 주소는 `127.0.0.1`·`*.invalid`·
+  가짜 키움 문자열뿐임을 실행 전에 확인. 시험 뒤 `git status --porcelain` 출력 없음.
+
+### 2. 설정 파일 (`/etc/kiwoom-v29-live/config.json`)
+
+`config.example.json` 을 그대로 복사하고 **`kiwoom.appkey_file`·`kiwoom.secretkey_file` 두 줄만** 서버의 기존 키 파일 경로
+(`/home/<서비스 사용자>/keys/<…>_appkey.txt`·`_secretkey.txt`, 파일 이름에 계좌형 숫자가 있어 적지 않음)로 채웠다. 키 파일 내용은
+열거나 출력하지 않았다(`stat` 으로 권한 `0600`, 소유자 = 서비스 사용자, 일반 파일임만 확인). 템플릿 대비 `diff` 는 이 두 줄뿐.
+
+| 키 | 값 |
+|---|---|
+| `mode` | `dryrun` |
+| `real_confirm` | `""` |
+| `quote_env` | `mock` (템플릿 그대로) |
+| `risk.unknown_order_link` | `halt` |
+| `risk.allow_real_without_fallback_webhook` | `false` |
+| `symbols` | `475050`, seed `1000000`, core_ratio `0.19`, KOSPI, etf true, enabled true |
+| `db_path`·`lock_path`·`log_path`·`heartbeat_path` | 템플릿 그대로 `/var/lib/kiwoom-v29-live/…` (서로 다름) |
+
+**비어 있는 설정** (값을 모르거나 결정 전이라 비워 둠): `account_no`, `account_label`, `telegram.token_file`, `telegram.chat_id`,
+`telegram.allowed_user_ids`, `risk.alert_fallback_webhook`, `risk.alert_fallback_log_path`, `risk.watchdog_ping_url`, `exclude_symbols`(빈 목록),
+`risk.min_cash_reserve_krw`(템플릿 0, 결정 필요). 텔레그램 토큰은 서버에 다른 봇(매직스플릿) 것만 있어 공유하지 않았다(409 충돌 위험, R6).
+
+권한: 폴더 `root:<서비스 사용자> 0750`, 파일 `root:<서비스 사용자> 0640` (서비스 사용자는 읽기만. 텔레그램 설정 변경은 R12 기본값대로 쓰지 않음).
+
+### 3. systemd 유닛
+
+```text
+sed 's/^User=CHANGE_ME_USER$/User=<서비스 사용자>/' 로 3개 생성 (WorkingDirectory·설정 경로는 템플릿 그대로)
+sudo install -o root -g root -m 0644 -t /etc/systemd/system kiwoom-v29-live.service kiwoom-v29-live-watchdog.service kiwoom-v29-live-alert@.service
+sudo systemctl daemon-reload
+```
+
+- A4: `diff v29live/systemd/<유닛> /etc/systemd/system/<유닛>` → 3개 모두 `User=` 한 줄만 다름.
+- `systemd-analyze verify` (두 서비스 유닛): kiwoom 유닛에 대한 경고·오류 없음 (다른 유닛 파일 읽기 권한 경고만 출력).
+- 상태 (daemon-reload 뒤):
+  - `kiwoom-v29-live.service`: `LoadState=loaded ActiveState=inactive SubState=dead UnitFileState=disabled NeedDaemonReload=no`
+  - `kiwoom-v29-live-watchdog.service`: 같음 (`inactive`/`disabled`)
+  - `kiwoom-v29-live-alert@.service`: `static` (템플릿, 인스턴스 없음)
+  - `systemctl list-timers --all` 에 kiwoom 타이머 없음. `/var/lib/kiwoom-v29-live` 는 아직 없음 (`StateDirectory=` 는 첫 시작 때 만들어짐).
+- **하지 않음**: start·restart·enable·`--now`·try-restart·preset, OnFailure 인스턴스 실행.
+
+### 4. 점검 (실행 전에 코드로 읽기 전용임을 확인)
+
+- `--check` (`__main__.py` `check`: 설정 로드·엔진 계산·경고 출력만, 네트워크·키·DB 안 씀):
+  `python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --check` → **종료 0**, BLOCKED 없음.
+  출력: `mode=dryrun quote_env=mock db=/var/lib/kiwoom-v29-live/v29live.db …`, `475050 seed=1,000,000 core_ratio=19.00% 코어=600,000 현금=400,000 1층=114,000 f_lock=False`,
+  WARNING 4줄 (대체 웹훅 없음 / 대체 로그 없음 / 텔레그램·웹훅 모두 없음 / ping URL 없음) — 모두 위 "비어 있는 설정" 때문이며 dryrun 준비 단계에서는 의도.
+- `--watchdog-status` (`watchdog.py main --status`: `detect()` 만, 알림·상태 파일 쓰기 없음, DB 는 `mode=ro`):
+  → **종료 0**, `process.state=NOT_STARTED`, `healthy=true`, `incidents=[]`, `watchdog_self={}`(감시견 미시작), `fallback_receipt.ok=false`(웹훅 미설정),
+  `deploy_warnings` 2줄(ping 없음·수신 확인 안 됨). 실행 뒤 `/var/lib/kiwoom-v29-live` 생기지 않음.
+- 돌리지 않은 것: `--watchdog-once`·`--fallback-test`·`--fallback-confirm`(전송·상태 파일 쓰기), 매매 실행(키움 호출), `legacy_check copy/report`(대상 DB 없음).
+- 설치 뒤 실행 중 서비스 목록·타이머 목록이 설치 전과 같음.
+
+### 5. 되돌리는 방법 (서비스를 시작하지 않았으므로 파일만 지우면 됨)
+
+```text
+sudo rm /etc/systemd/system/kiwoom-v29-live.service /etc/systemd/system/kiwoom-v29-live-watchdog.service /etc/systemd/system/kiwoom-v29-live-alert@.service
+sudo systemctl daemon-reload
+sudo rm -r /etc/kiwoom-v29-live
+sudo rm -r /opt/kiwoom-v29-live
+```
+키 파일·다른 서비스·기존 DB 는 이번에 바꾸지 않았으므로 되돌릴 것이 없다.
+
+### 6. 남은 확인·결정 (실전 전)
+
+- 시작 전 채울 값: 위 "비어 있는 설정". 특히 `account_no`(dryrun 에서는 불필요), 대체 웹훅·ping·v29 전용 텔레그램 봇.
+- 키 파일은 같은 계좌의 다른 프로그램(매직스플릿)이 쓰는 키와 같은 파일이다. 두 프로그램이 같은 앱키로 토큰을 따로 발급할 때 서로의 토큰에
+  영향이 있는지 확인 필요(미확인). 또 `quote_env=mock`(모의 시세 서버)과 실전 앱키 조합이 dryrun 시세 조회에서 통하는지 미확인 — 시작 전 결정 필요.
+
+### 미검증 유지
+
+- 실제 외부 경보(텔레그램·대체 웹훅·dead-man ping)의 사람 수신: 여전히 **미검증**.
+- 운영 systemd 실제 시작·`Restart=`·`RestartPreventExitStatus=2 3`·`WatchdogSec`·`OnFailure`·`ProtectSystem=full`·감시견 락 경합: 유닛은 **설치만** 했고 시작하지 않아 여전히 **미검증**.
+- 실제 키움 주문 수명주기(접수·부분체결·취소·취소 확인, 모의·실전): 여전히 **미검증**.
