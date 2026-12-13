@@ -1248,3 +1248,36 @@ time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
 - 실행 뒤 `systemctl --user list-units --all 'v29-item71-test-*'` 0건, 사용자 유닛 폴더에 `v29-item71-test-*` 파일 없음, 이 실행이 새로 남긴 `/tmp/v29live-test-*` 없음.
 - 참고(최종 아님): 교차 검증 시작 때 `a4520ae` 전체 실행도 258건 OK(skipped=1)였으나 실행 도중 수정을 시작해 CLI 하위 프로세스 시험 일부가 수정본을 읽었을 수 있어 기록으로 쓰지 않는다.
 - 이 기록을 담은 문서 커밋은 `f6f3551` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
+
+## item 73 — Muse 조건 확인 (2026-12-13)
+
+Muse 답: 세 가지 모두 현재 안전 동작 유지, 조건 붙음. `bce6de1` 기준으로 코드·시험으로 확인하고 부족한 것만 고쳤다(커밋 `c6c4962`).
+실전·모의 주문 0건, 실전 설정·DB·계좌 접근 0건, 서버 적용 없음.
+
+| # | 조건 | 판정 | 근거 |
+|---|---|---|---|
+| 1 | 복원 명령은 넣지 않는다. 수동 절차에 db/wal/shm 한 묶음 보관·복원, 복원 전 기존 파일 백업, 복원 후 무결성 확인 | `bce6de1` 부족 → 고침 | `legacy_check.py` 에 복원 명령 없음(`copy`·`report` 만). `DEPLOY_CHECKLIST.md` 「수동 복원 절차 (item 73)」 추가: 세 파일 묶음째 이동 보관(삭제 없음)·묶음째 복원, 다른 묶음 `-wal` 섞임 금지, 복원 전 지금 파일을 `before-restore-<시각>/` 로 이동·해시, 복원 뒤 `legacy_check copy`(임시 사본에 WAL 반영 + `quick_check`)·`report` 로 확인하고 복원 파일 해시 불변 확인, 복원은 HALT 를 풀지 않음 |
+| 2a | db_write_check 는 같은 키 upsert 한 줄만 | 충족 | `store.py` `write_check` 의 단일 `insert … on conflict(key) do update` (kv `db_write_check`). 시험 `test_item73_muse.TestWriteCheckConditions.test_write_check_upserts_one_kv_row_and_nothing_else` (3회 호출 뒤 그 행 하나, 나머지 DB 덤프 동일) |
+| 2b | 실패해도 heartbeat 가 죽지 않고 원래 쓰기 실패·HALT 를 가리지 않음 | 충족 | `runner.py` `heartbeat_once` 가 write_check 예외를 잡음. 실패는 `write_fail_since` 를 바꾸지 않음(처음 실패 시각 유지). 시험 `test_write_check_failure_keeps_original_failure_and_halt_and_heartbeat_survives` (실제 잠금 실패·False·RuntimeError·sqlite 오류 모두 heartbeat 파일 기록, `write_fail_since` 동일, HALT 유지) |
+| 2c | 성공해도 HALT 자동 해제 안 함 | 충족 | write_check 는 kv `halts` 를 건드리지 않고 `persist_halts` 는 추가만(`setdefault`). 시험 `test_write_check_success_does_not_release_halt` |
+| 2d | 로그는 상태가 바뀔 때만 | `bce6de1` 부족(결과 로그 없음·예외는 매 주기 로그) → 고침 | `runner.py` `_note_write_check`: ok/fail/error 가 바뀔 때만 한 줄. 시험 `test_write_check_logs_only_on_state_change` (9회 호출 → 4줄) |
+| 3a | 어느 종목인지 모르는 미확인 주문은 전 종목 차단 | 충족 | `broker.py` `db_block_reason` 의 `v.get("code") in (code, None)`, `prepare`·`Runner.block_reason` 이 이것을 먼저 봄. 시험 `TestUnknownOrderAndManualHaltRelease.test_unverified_order_with_unknown_code_blocks_every_symbol` (한 번도 읽지 못한 주문 → 세 종목 모두 차단, `prepare` None, 주문 0) |
+| 3b | DB 장애 기한 HALT 는 수동 `--clear-halt` 로만. 자동 재개 금지 | 충족 | HALT 를 지우는 코드는 `__main__.py` 의 `--clear-halt`(락을 잡아야 실행 = 서비스 정지 상태) 하나뿐. 감시견은 DB 를 읽기만 함. 시험 `test_db_outage_deadline_halt_survives_recovery_and_restart_cleared_only_by_clear_halt` (읽기 장애 기한 HALT → DB 복구·대조·heartbeat 쓰기 확인·재시작 뒤에도 HALT·차단 유지 → `python -m v29live --clear-halt` 로만 해제) |
+
+결함 주입 (저장소 밖 임시 사본, 새 시험만 실행): M1 write_check 가 kv `halts` 삭제 → 1건 실패, M2 로그 상태 비교 제거 → 1건, M3 종목 불명 차단 제거 → 1건,
+M4 heartbeat 가 write_check 예외를 못 잡음 → 2건, M5 미확인 주문이 없으면 HALT 를 비움(자동 재개) → 3건, M6 write_check 가 매번 다른 키에 씀 → 2건. 6건 모두 잡힘.
+
+### Muse 조건 반영 커밋 `c6c4962` 전체 실행 (GCP 서버, Python 3.10.12, 작업 트리 깨끗함, 단독)
+
+```bash
+time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
+# Ran 278 tests in 437.613s
+# OK (skipped=1)
+# real 7m18.049s
+```
+- 실행 278, 통과 277, 건너뜀 1, 실패 0, 오류 0. `f6f3551` 의 272건 + 새 6건(`test_item73_muse`).
+- 건너뛴 1건: `test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` (`V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀`).
+- 같은 실행의 측정 출력: `[item71] lock held until released, busy timeout 10s: cancel->HALT(memory block) 10.1s, watch cycle 10.1s`,
+  `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.1s, HALT in memory`.
+- 실행 뒤 시험용 사용자 유닛 `v29-item71-test-*` 0건.
+- 이 기록을 담은 문서 커밋은 `c6c4962` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
