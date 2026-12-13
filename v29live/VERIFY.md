@@ -1407,3 +1407,53 @@ time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
 - 사람의 외부 알림(텔레그램 등) 실제 수신: 미검증.
 - 실제 키움 주문 수명주기(접수·체결·취소·정리가 settled_at·applied_at·filled_qty 로 이어지는지): 미검증. 가짜 서버 시험으로 대체하지 않았다.
 - Windows `msvcrt` 락 경로, systemd `Restart=` 실제 유닛 동작: 실행하지 않음.
+
+## item 75 — 배포 준비 자료 (DEPLOY.md) 작성 (2026-12-13, 작성 워커 1/2단계)
+
+기준 커밋 `6a1ef2b40508cab04792310d0531da126263f355`. 바꾼 파일: `v29live/DEPLOY.md`(새로 만듦), `v29live/VERIFY.md`(이 절).
+코드·설정 템플릿·유닛 파일은 바꾸지 않았다 (`git diff --stat 6a1ef2b HEAD -- . ':(exclude)*.md'` 출력 없음).
+서버 설치·서비스 시작·실전 주문·조회 호출·실제 DB 복사·실전 설정/키 열람·push 는 하지 않았다. 교차 검증과 push 는 다음 워커가 한다.
+
+### 실행해 확인한 것 (GCP 서버 작업 트리, Python 3.10.12, 임시 폴더의 가짜 DB·가짜 설정)
+
+- `git rev-parse HEAD` → `6a1ef2b40508cab04792310d0531da126263f355`. `sha256sum v29live/engine_v29.py` → `b8397fec…4ad6b3`. 코드·템플릿·유닛
+  22개 파일 sha256 을 DEPLOY.md 1.2 표에 적음. `git merge-base --is-ancestor` → ancestor-ok.
+- `--help`: `python3 -X utf8 -m v29live`, `v29live.legacy_check copy`/`report`, `v29live.watchdog` 의 옵션이 DEPLOY.md 에 적은 것과 같음.
+  저장소 루트 밖에서 실행하면 `No module named v29live`(종료 1) → 문서에 저장소 루트에서 실행하라고 적음.
+- `--check`: 예시 설정 그대로 0(WARNING 4줄). 가짜 설정으로 real_confirm 빈 값 2, account_no 빈 값 2, 웹훅 빈 값 1(BLOCKED),
+  `allow_real_without_fallback_webhook=true` 0(BLOCKED 없음), 웹훅·ping 채움 0, `lock_path`=`db_path` 2,
+  `unknown_order_link=sole_candidate` 0(경고 없음). 결과는 DEPLOY.md 2.2.
+- `legacy_check copy`/`report` (가짜 DB, DEPLOY.md 3.4): 락 파일 없음 2, `--lock`/`--no-lock` 없음 2, 다른 프로세스가 락 보유 2,
+  정상 0 + sha256 줄, 같은 dst 재실행 2(덮어쓰기 거부), `-wal` 남은 원본에 report 2, 같은 원본 copy 0(WAL 바이트·해시 출력, 사본 report 가
+  WAL 에만 있던 HALT 행을 보여 1), 원본 `.db`·`-wal`·`-shm` sha256 전후 같음.
+- `--clear-halt` (가짜 DB): 락 보유 중 3(`이미 실행 중입니다`), 락 비어 있음 0(`해제: 475050 시험용 HALT`), 다시 0(`(중지 아님)`).
+  kv `halts` 만 지우고 주문 행·`day_halt` 는 바꾸지 않음(코드 확인).
+- `stat -f -c %T /var/lib` → `ext2/ext3` (하드 링크 지원, rename 대체 경로 안 탐).
+- 전체 시험 (작업 트리 = 기준 커밋, 문서 추가 전):
+
+```bash
+python3 -X utf8 -m unittest discover -s v29live/tests -t .
+# Ran 312 tests in 419.896s
+# OK (skipped=1)
+```
+- 실행 312, 통과 311, 건너뜀 1 (`V29_REPRO_CSV` 없음), 실패 0, 오류 0. 종료 코드 0.
+
+### 실행하지 않은 것 (DEPLOY.md 에 [미실행] 으로 표시)
+
+- 서버 배포 경로의 1.1 대조 명령, 실제 DB 의 `copy`, `ln` 시험, `systemctl status`, `sudo -u`, `--fallback-test`/`--fallback-confirm`,
+  `--watchdog-status`, 롤백(`git checkout <이전 커밋>`).
+
+### 문서와 코드가 어긋나 보이는 점 (코드는 고치지 않음, 보고만)
+
+1. 예시 매매 유닛의 `ProtectSystem=full` 은 `/etc` 를 읽기 전용으로 만들므로, 텔레그램 설정 변경(`config.write_symbol_value`·`add_symbol`)이
+   `/etc/kiwoom-v29-live/config.json` 을 쓰지 못할 것으로 보인다 (분석, 미실행). 실패하면 값은 바뀌지 않고 `FILE_ERROR` 로 기록된다(안전 쪽).
+2. `unknown_order_link="sole_candidate"` 와 `allow_real_without_fallback_webhook=true` 는 `mode=real` 에서도 `--check` 종료 0 으로
+   통과한다. 결정(halt·우회 끔)은 코드가 강제하지 않고 눈 대조로만 확인된다.
+3. `legacy_check copy` 출력은 하드 링크/rename 중 어느 경로로 내보냈는지 표시하지 않는다. 문서에서는 백업 폴더 파일 시스템 확인으로 대신했다.
+
+### 미검증 (이번에도)
+
+- 외부 알림(텔레그램·대체 웹훅·dead-man ping)의 사람 수신: 미검증.
+- 실제 키움 주문 수명주기(모의·실전): 미검증. 가짜 서버 시험으로 대체하지 않았다.
+- systemd 유닛 설치·`Restart=`·`WatchdogSec`·`OnFailure` 의 시스템 매니저 동작: 미검증 (설치 안 함).
+- Windows (`msvcrt` 락 경로 포함): 실행하지 않음.
