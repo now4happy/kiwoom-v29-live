@@ -1352,3 +1352,58 @@ time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
 - 같은 실행의 측정 출력: `[item71] lock held until released, busy timeout 10s: cancel->HALT(memory block) 10.1s, watch cycle 10.1s`,
   `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.1s, HALT in memory`.
 - 이 기록을 담은 문서 커밋은 `1d1cc48` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
+
+## item 74 — 3/3단계 교차 검증 (2026-12-13)
+
+대상 `9a01fc6..98d9fb5`. 구현·시험 워커의 보고를 믿지 않고 기준 커밋(`9a01fc6`)과 최종 커밋(`98d9fb5`)을 따로 풀어 같은 재현 스크립트로 비교했다.
+임시 SQLite·임시 락 파일만 썼고 실전 설정·DB·계좌·서비스·유닛은 건드리지 않았다. 코드 수정 없음.
+
+### 재현 (report CLI 종료 코드, 기준 → 최종)
+
+| 행 | 기준 | 최종 |
+|---|---|---|
+| 정상 DONE (settled·applied 있음, filled=qty) | 0 | 0 |
+| DONE, settled_at·applied_at NULL | **0** | 3 |
+| DONE, settled_at·applied_at `''` | **0** | 3 |
+| DONE, settled_at NULL, applied_at 있음 | **0** | 3 |
+| DONE, settled 있음, applied 없음 | 1 | 1 |
+| DONE, filled_qty NULL / -1 / qty 초과 / `'x'` | **0** | 3 |
+| DONE filled 0, REJECTED filled 0, 빈 DB | 0 | 0 |
+
+### 복사 중 락 (별도 프로세스에서 `SingleInstance` 시작을 `_sha256` 호출마다 시도)
+
+- 기준: 바이트 복사 전후·사본 해시 5단계 모두 **시작됨**, `copy` 에 `--lock`/`--no-lock` 없으면 0 (락 확인 없이 복사).
+- 최종: 5단계 모두 거부, 끝난 뒤 시작 가능, 예외 뒤에도 시작 가능, 실패한 호출의 `--dst` 와 임시 폴더 안 남음, 플래그 없으면 2.
+- 임시 폴더 → link 내보내기: 체크포인트 안 된 WAL(50행) 원본 → 사본 50행, journal_mode=delete, 사본 옆 `-wal` 없음, 원본 `.db`·`-wal`·`-shm` 해시 불변,
+  사본 nlink 1. 내보내기 직전 남이 `--dst` 를 만들면 거부하고 그 파일 내용 유지. 시작 때 `--dst` 있으면 거부.
+- 잔여 위험(낮음): 하드 링크를 못 쓰는 파일 시스템에서만 쓰는 대체 경로는 존재 확인 뒤 `os.rename` 이라 그 사이 경합에서 덮어쓸 수 있다. Linux ext4 에서는 이 경로를 타지 않는다.
+- 락 방식: `lock.py` 의 `SingleInstance` 와 같은 `fcntl.flock`(Windows 는 같은 바이트 `msvcrt.locking`)이라 서로 막는다.
+- DEPLOY_CHECKLIST 의 `copy` 명령 4곳 모두 `--lock <lock_path>`. `--no-lock` 은 절차에서 쓰지 않는다고 적혀 있고 CLI 경고와 일치.
+
+### 결함 주입 표본 (최종 코드 사본에서 한 군데씩 바꿔 `test_item74`·`test_item74_edges` 실행 뒤 되돌림)
+
+| 주입 | 결과 |
+|---|---|
+| 정리 시각 없는 DONE 을 판단 불가에서 뺌 | 실패 5 |
+| 락을 잡자마자 놓고 복사 | 실패 10 |
+| 내보내기를 `os.replace`(덮어쓰기)로 | 실패 1 |
+| CLI 가 `--lock`/`--no-lock` 없이 허용 | 실패 1 |
+| filled_qty > qty 허용 | 실패 3 |
+
+### 최종 커밋 `98d9fb5` 전체 실행 (GCP 서버, Python 3.10.12, 작업 트리 깨끗함)
+
+```bash
+time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
+# Ran 312 tests in 398.896s
+# OK (skipped=1)
+# real 6m39.180s
+```
+- 실행 312, 통과 311, 건너뜀 1 (`test_engine_repro.RealDataRepro.test_475050_fills_byte_identical`, `V29_REPRO_CSV` 없음), 실패 0, 오류 0.
+- 측정 출력: `[item71] ... cancel->HALT(memory block) 10.1s, watch cycle 10.1s`, `[item72] ... watch cycle 10.1s, HALT in memory`.
+- 이 섹션을 더한 커밋은 VERIFY.md 만 바꾼다(코드·시험은 `98d9fb5` 와 같음).
+
+### 미검증 (이번에도)
+
+- 사람의 외부 알림(텔레그램 등) 실제 수신: 미검증.
+- 실제 키움 주문 수명주기(접수·체결·취소·정리가 settled_at·applied_at·filled_qty 로 이어지는지): 미검증. 가짜 서버 시험으로 대체하지 않았다.
+- Windows `msvcrt` 락 경로, systemd `Restart=` 실제 유닛 동작: 실행하지 않음.
