@@ -1018,13 +1018,29 @@ class Runner:
             # item 73: 실패한 쓰기 뒤 쓰기가 없으면(장외·idle) write 실패 기록이 지워지지 않는다. 잠금이 잡히면 실제 쓰기
             # 한 번(kv db_write_check)으로 확인한다: 경보 해제를 '잠금 확인'이 아닌 '실제 쓰기 성공'으로 구분하기 위해.
             if probed and self.store.health.snapshot().get("write_fail_since") is not None:
-                self.store.write_check(self.now().isoformat(timespec="seconds"))
+                res = self.store.write_check(self.now().isoformat(timespec="seconds"))
+                if res is not None:
+                    self._note_write_check("ok" if res else "fail")
         except Exception as e:
-            log_.warning("db write check error: %s: %s", type(e).__name__, e)
+            self._note_write_check("error", "%s: %s" % (type(e).__name__, e))
         try:
             self.write_heartbeat(clean_shutdown=False)
         except Exception as e:
             log_.warning("heartbeat write error: %s: %s", type(e).__name__, e)
+
+    def _note_write_check(self, state, detail=None):
+        """item 73: heartbeat 의 실제 쓰기 확인(write_check) 결과는 상태가 바뀔 때만 로그에 남긴다 (5초마다 반복 기록 방지).
+        결과는 DbHealth(heartbeat db.*)에 이미 있고, HALT·차단과는 무관하다 (이 확인이 성공해도 HALT 를 풀지 않는다)."""
+        prev = getattr(self, "_write_check_state", None)
+        self._write_check_state = state
+        if state == prev:
+            return
+        if state == "ok":
+            log_.info("DB 실제 쓰기 확인 성공 (db_write_check): 쓰기 실패 기록 해제. HALT·미확인 주문 차단은 그대로")
+        elif state == "fail":
+            log_.warning("DB 실제 쓰기 확인 실패 (db_write_check): 쓰기 실패 기록 유지")
+        else:
+            log_.warning("DB 실제 쓰기 확인 오류 (db_write_check): %s", detail)
 
     def _hb_loop(self):
         interval = float(self.cfg["risk"].get("heartbeat_interval_s", 5))
