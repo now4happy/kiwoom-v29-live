@@ -32,7 +32,7 @@ from v29live.watchdog import Watchdog
 
 from . import helpers as H
 from .test_cancel_watcher import _TGStub, no_fill
-from .test_item71_cancel_record import RISK, DbLocker, TestCancelRecordLostByProcessExit, _Item71
+from .test_item71_cancel_record import RISK, HeldDbLocker, TestCancelRecordLostByProcessExit, _Item71
 from .test_round2 import CODE
 
 WEBHOOK = "http://127.0.0.1:9/unused"
@@ -123,17 +123,31 @@ class TestWatchStartWriteFailure(_Item72):
 
     def test_cancel_unknown_after_restart_halts_with_db_locked_at_watch_start_prod_timeout(self):
         recovered, fake, clock, directory, oid = self.kill_after_cancel_response("unknown_open")
-        locker = DbLocker(os.path.join(directory, "v29.db"), hold_s=13.0)
+        locker = HeldDbLocker(os.path.join(directory, "v29.db"))
+        self.addCleanup(locker.release)
+        seen = []
+        orig_halt = recovered.watcher._on_halt
+
+        def halt_then_release(code, reason):
+            # HALT 판정이 잠금 유지 중에 났는지, 감시 시작 기록이 실제로 실패했는지 남기고 잠금을 푼다.
+            seen.append((locker.held, recovered.store.health.snapshot()["write_fail_count"]))
+            locker.release()
+            return orig_halt(code, reason)
+
         locker.acquire()
         t0 = time.monotonic()
         try:
-            recovered.watch_orders()        # 3096dc7: sqlite3.OperationalError 가 여기서 나왔다
+            with patch.object(recovered.watcher, "_on_halt", side_effect=halt_then_release):
+                recovered.watch_orders()        # 3096dc7: sqlite3.OperationalError 가 여기서 나왔다
         finally:
             elapsed = time.monotonic() - t0
-            locker.wait()
+            locker.release()
+        self.assertTrue(seen, "no HALT in the watch cycle")
+        self.assertEqual(seen[0][0], True, "HALT only after lock release")
+        self.assertGreaterEqual(seen[0][1], 1, "watch-start write did not fail")
         self.assertIn(CODE, recovered.halts(), "HALT lost when DB locked at watch start")
         self.assertEqual(self.cancel_count(fake), 1)
-        print("\n[item72] lock at watch start (13s, busy 10s): watch cycle %.1fs, HALT in memory" % elapsed)
+        print("\n[item72] lock at watch start (held until HALT, busy 10s): watch cycle %.1fs, HALT in memory" % elapsed)
         recovered.watch_orders(force=True)
         self.assertIn(CODE, recovered.store.get("halts", {}))
         self.assert_blocked_no_new_orders(recovered, fake, clock)
@@ -144,7 +158,7 @@ class TestWatchStartWriteFailure(_Item72):
         runner.tick()
         oid = runner.link(CODE)
         clock.set(clock() + timedelta(seconds=60))
-        locker = DbLocker(os.path.join(directory, "v29.db"), hold_s=11.0)
+        locker = HeldDbLocker(os.path.join(directory, "v29.db"))
         locker.acquire()
         try:
             runner.watch_orders()
@@ -170,7 +184,7 @@ class TestWatchdogDbOutage(_Item72):
         runner.write_heartbeat()
         self.assertNotIn("DB_UNAVAILABLE", self.kinds(wd.check_once(now=clock(), ping=False)))
 
-        locker = DbLocker(os.path.join(directory, "v29.db"), hold_s=14.0)
+        locker = HeldDbLocker(os.path.join(directory, "v29.db"))
         locker.acquire()
         try:
             with self.assertRaises(sqlite3.OperationalError):
@@ -316,7 +330,7 @@ class TestRestartDuringLongDbLock(_Item72):
         sink = []
         wd = self.make_watchdog(directory, clock, running=False, sink=sink)
 
-        locker = DbLocker(os.path.join(directory, "v29.db"), hold_s=14.0)
+        locker = HeldDbLocker(os.path.join(directory, "v29.db"))
         locker.acquire()
         try:
             clock.set(clock() + timedelta(seconds=40))

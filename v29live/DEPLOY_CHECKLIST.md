@@ -102,7 +102,7 @@ HALT 한다. 감시견 `CANCEL_UNCONFIRMED` 경보도 나가지 않는다(`cance
 | E1 | 감시견 점검 | `--watchdog-status` (읽기 전용): `process.state=RUNNING`, `incidents=[]`, `fallback_receipt.ok=true`, `deploy_warnings=[]` |
 | E2 | 시작 알림 | 텔레그램 "v29 시작" 수신, 감시견 PROBE 가 대체 채널에 도착 |
 | E3 | 시작 대조 | HALT 종목 없음 (있으면 사유 확인 전 해제 금지) |
-| E5 | DB 장애 경보 (item 72) | `DB_UNAVAILABLE` 은 감시견이 DB 를 못 읽거나(배타 잠금 `db_unavailable_alert_s`=30초 이상·손상·권한·파일 없음) 매매 프로세스가 DB 쓰기 실패를 30초 넘게 보고할 때 나간다. 이 동안 감시견은 주문 상태를 볼 수 없다. 받으면 계좌에서 미체결을 직접 확인 |
+| E5 | DB 장애 경보 (item 72) | `DB_UNAVAILABLE` 은 감시견이 DB 를 못 읽거나(배타 잠금 `db_unavailable_alert_s`=30초 이상·손상·권한·파일 없음) 매매 프로세스가 DB 쓰기 실패·쓰기 잠금 확인 실패(heartbeat 주기마다 0.2초 `BEGIN IMMEDIATE`→`ROLLBACK`, 데이터 변경 없음)를 30초 넘게 보고할 때, 또는 매매 프로세스가 시작 중 DB 오류로 죽었을 때(heartbeat `phase=start_failed`, 바로) 나간다. 이 동안 감시견은 주문 상태를 볼 수 없다. 받으면 계좌에서 미체결을 직접 확인 |
 | E4 | 재시작 알림 의미 | `PROCESS_RESTARTED`·`RECOVERED:*`·`CLEARED:*` 알림은 **주문 정합성을 확정하지 않는다**. 받으면 미정리 주문·HALT·잔고를 직접 대조 |
 
 상주 감시견이 도는 동안에는 `--watchdog-once` 를 쓰지 않는다 (같은 상태 파일을 쓰고 알림을 보냄). 수동 점검은 `--watchdog-status`.

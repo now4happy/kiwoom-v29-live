@@ -69,6 +69,65 @@ class DbLocker:
             self.proc.wait(timeout=self.hold_s + 30)
 
 
+HELD_LOCKER = r"""
+import os, sqlite3, sys, time
+con = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=1)
+con.execute('begin immediate')
+open(sys.argv[2], 'w').write('locked')
+t0 = time.monotonic()
+while not os.path.exists(sys.argv[3]) and time.monotonic() - t0 < float(sys.argv[4]):
+    time.sleep(0.02)
+con.execute('rollback')
+con.close()
+"""
+
+
+class HeldDbLocker:
+    """DbLocker 와 같지만 release() 를 부를 때까지 잠금을 놓지 않는다 (안전 상한 max_s).
+
+    item 72 (2단계)에서 확인한 것: SQLite 기본 busy 처리기는 실제 경과 시간이 아니라 자기가 요청한 sleep 합계로
+    busy timeout(10초)을 센다. CPU 부하로 sleep 이 늦게 깨면 실제 대기는 10초를 넘고, 고정 시간(13초 등) 잠금이
+    먼저 풀려 '기록 실패' 대신 '늦은 기록 성공'이 된다 (item 71 의 t_halt 13.07초 실패). 잠금을 시험이 직접 풀면
+    부하와 상관없이 기록이 실패한다.
+    """
+
+    def __init__(self, db_path, max_s=60.0):
+        self.db_path = db_path
+        self.max_s = max_s
+        self.proc = None
+        self.flag = db_path + ".locked-flag"
+        self.release_flag = db_path + ".release-flag"
+        self.released_at = None
+
+    def acquire(self):
+        for f in (self.flag, self.release_flag):
+            if os.path.exists(f):
+                os.remove(f)
+        self.released_at = None
+        self.proc = subprocess.Popen([sys.executable, "-c", HELD_LOCKER, self.db_path, self.flag,
+                                      self.release_flag, str(self.max_s)])
+        t0 = time.monotonic()
+        while not os.path.exists(self.flag):
+            if time.monotonic() - t0 > 10:
+                raise RuntimeError("locker did not acquire")
+            time.sleep(0.01)
+
+    @property
+    def held(self):
+        return self.proc is not None and self.released_at is None and self.proc.poll() is None
+
+    def release(self):
+        if self.proc is None:
+            return
+        with open(self.release_flag, "w") as f:
+            f.write("release")
+        self.proc.wait(timeout=self.max_s + 30)
+        if self.released_at is None:
+            self.released_at = time.monotonic()
+
+    wait = release
+
+
 class _Item71(_Base):
     def cancel_count(self, fake):
         return self.api_count(fake, "kt10003")
@@ -97,7 +156,9 @@ class TestCancelRecordFailureUnderDbLock(_Item71):
         oid = runner.link(CODE)
         self.assertEqual(runner.store.order(oid)["state"], "ACCEPTED")
 
-        locker = DbLocker(os.path.join(directory, "v29.db"), hold_s=13.0)
+        # 잠금은 시험이 풀 때까지 유지한다 (고정 13초 잠금은 부하로 busy 대기가 늘면 먼저 풀려 기록이 늦게 성공했다).
+        locker = HeldDbLocker(os.path.join(directory, "v29.db"))
+        self.addCleanup(locker.release)
         orig_cancel = runner.client.cancel
 
         def cancel_then_lock(code, ord_no):
@@ -113,7 +174,10 @@ class TestCancelRecordFailureUnderDbLock(_Item71):
         orig_halt = runner.watcher._on_halt
 
         def timed_halt(code, reason):
-            halt_called.append(time.monotonic())
+            halt_called.append((time.monotonic(), locker.held, runner.store.health.snapshot()))
+            # HALT 판정을 본 뒤 잠금 해제: 이전 13초 잠금과 같이 HALT 기록 자체는 잠금이 풀린 뒤 이뤄진다
+            # (나머지 기록이 busy timeout 을 거듭 기다리지 않게).
+            locker.release()
             return orig_halt(code, reason)
 
         clock.set(clock() + timedelta(seconds=60))   # 취소 시각 도달 (기한 = +120초 뒤)
@@ -123,15 +187,20 @@ class TestCancelRecordFailureUnderDbLock(_Item71):
             runner.watch_orders()
         t_done = time.monotonic() - t0
         self.assertTrue(halt_called, "HALT not raised in the same watch cycle")
-        t_halt = halt_called[0] - t0
+        t_mono, held_at_halt, health_at_halt = halt_called[0]
+        t_halt = t_mono - t0
         # 기한 만료까지 시계를 옮기지 않았는데도 같은 감시 주기 안에서 HALT·신규 주문 차단.
         self.assertIn(CODE, runner.halts(), "HALT delayed (cancel-unknown fact lost on record failure)")
         self.assertEqual(self.cancel_count(fake), 1)
-        # 기한 HALT 였다면 시계로 120초 뒤. 여기서는 취소 결과 기록의 busy timeout(10초) 한 번만 기다린다.
-        self.assertLess(t_halt, 12.0)
-        print("\n[item71] lock 13s, busy timeout 10s: cancel->HALT(memory block) %.1fs, watch cycle %.1fs" % (
-            t_halt, t_done))
-        locker.wait()
+        # 기한 HALT 였다면 시계로 120초 뒤. 여기서는 취소 결과 기록이 (busy timeout 뒤) 실패한 그 자리에서 HALT 한다:
+        # 잠금이 아직 유지되는 동안, 취소 결과 기록 실패가 DbHealth 에 남은 상태로. (이전 단정 t_halt < 12.0 은 벽시계
+        # 기준이라 부하로 busy 대기가 늘면 13초 고정 잠금이 먼저 풀려 '늦은 기록 성공' 경로로 바뀌었다 — HeldDbLocker 참고.)
+        self.assertTrue(held_at_halt, "HALT only after the lock was released (waited for the DB)")
+        self.assertGreaterEqual(health_at_halt["write_fail_count"], 1, "cancel-result record did not fail")
+        self.assertEqual(self.cancel_count(fake), 1)
+        print("\n[item71] lock held until released, busy timeout 10s: cancel->HALT(memory block) %.1fs, "
+              "watch cycle %.1fs" % (t_halt, t_done))
+        locker.release()
 
         # 잠금이 풀린 뒤: HALT 가 DB 에도 남고, 알림이 아웃박스에 들어간다. 취소 결과 미확인 표시는 유지.
         runner.watch_orders(force=True)

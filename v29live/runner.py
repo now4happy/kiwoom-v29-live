@@ -79,6 +79,7 @@ class Runner:
         self._quote_inflight = set()
         self._started_at = None
         self._phase = "init"
+        self._start_error = None
         self._hb_seq = 0
         self._watchdog_seen = {"checked_at": None, "ok": None, "age_s": None, "reason": None}
         self._quote_seq = 0
@@ -209,6 +210,22 @@ class Runner:
 
     # ---------- 시작 ----------
     def start(self):
+        """item 72 (2단계): 시작 중 DB 오류(쓰기 잠금이 busy timeout 보다 길게 유지·손상 등)로 끝나면, 예외를 그대로
+        내보내기 전에 phase=start_failed 와 DbHealth 를 heartbeat 파일에 남긴다. 프로세스는 죽고 감시견 쪽에서는
+        WAL 읽기가 되므로, 이 기록이 없으면 감시견은 PROCESS_DOWN 만 보고 원인이 DB 라는 것을 알 수 없다."""
+        try:
+            return self._start()
+        except sqlite3.Error as e:
+            self._phase = "start_failed"
+            self._start_error = "%s: %s" % (type(e).__name__, e)
+            log_.critical("[START-DB-FAIL] 시작 중 DB 오류로 시작 실패 (신규 주문·취소 없음): %s", self._start_error)
+            try:
+                self.write_heartbeat(clean_shutdown=False)
+            except Exception as e2:
+                log_.warning("start-failed heartbeat write error: %s: %s", type(e2).__name__, e2)
+            raise
+
+    def _start(self):
         pending_halts = []
         self._started_at = self.now().isoformat(timespec="seconds")
         self._phase = "starting"
@@ -859,6 +876,7 @@ class Runner:
             "seq": self._hb_seq,
             "started_at": self._started_at,
             "phase": "stopped" if clean_shutdown else self._phase,
+            "start_error": self._start_error,
             "clean_shutdown": bool(clean_shutdown),
             "watchdog_seen": dict(self._watchdog_seen),
             "watcher": self.watcher.liveness_snapshot(),
@@ -958,17 +976,27 @@ class Runner:
                      notify=True, critical=True, dedup_key="WATCHDOG_DOWN")
         return ok
 
+    def heartbeat_once(self):
+        """heartbeat 스레드 한 주기: 감시견 생존 확인 -> DB 쓰기 잠금 확인 -> heartbeat 파일. 어느 것도 예외를 내지 않는다."""
+        try:
+            self.check_watchdog_alive()
+        except Exception as e:
+            log_.warning("watchdog liveness check error: %s: %s", type(e).__name__, e)
+        try:
+            # item 72 (2단계): 쓰기를 시도하지 않는 동안(미정리 주문 없음·장외)에도 다른 프로세스의 긴 쓰기 잠금이
+            # heartbeat(db.probe_fail_since)로 드러나게 한다. 잠금 확인은 0.2초만 기다린다.
+            self.store.probe_write()
+        except Exception as e:
+            log_.warning("db write probe error: %s: %s", type(e).__name__, e)
+        try:
+            self.write_heartbeat(clean_shutdown=False)
+        except Exception as e:
+            log_.warning("heartbeat write error: %s: %s", type(e).__name__, e)
+
     def _hb_loop(self):
         interval = float(self.cfg["risk"].get("heartbeat_interval_s", 5))
         while not self._stop_event.is_set():
-            try:
-                self.check_watchdog_alive()
-            except Exception as e:
-                log_.warning("watchdog liveness check error: %s: %s", type(e).__name__, e)
-            try:
-                self.write_heartbeat(clean_shutdown=False)
-            except Exception as e:
-                log_.warning("heartbeat write error: %s: %s", type(e).__name__, e)
+            self.heartbeat_once()
             self._stop_event.wait(interval)
 
     def _quote_loop(self):

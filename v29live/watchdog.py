@@ -499,7 +499,7 @@ class Watchdog:
                     pass
         return out
 
-    def _db_unavailable(self, db, hb, use_hb, now_dt):
+    def _db_unavailable(self, db, hb, use_hb, now_dt, start_failed_hb=None):
         """item 72: DB 를 읽을 수 없거나(감시견 관측) 매매 프로세스가 DB 쓰기·읽기 실패를 보고하면 경보 사건을 만든다.
 
         - 감시견 읽기: 잠금(busy)은 db_unavailable_alert_s 넘게 이어질 때, 손상·권한·파일 없음은 바로.
@@ -536,7 +536,7 @@ class Watchdog:
                 reasons.append("감시견 DB 읽기 잠김 %.0f초째 (한도 %.0f초)" % (elapsed, self.db_unavailable_alert_s))
         hdb = (hb or {}).get("db") if use_hb else None
         if isinstance(hdb, dict):
-            for kind, label in (("write", "쓰기"), ("read", "읽기")):
+            for kind, label in (("write", "쓰기"), ("read", "읽기"), ("probe", "쓰기 잠금 확인")):
                 since = hdb.get(kind + "_fail_since")
                 if since is None:
                     continue
@@ -547,6 +547,13 @@ class Watchdog:
                 if elapsed >= self.db_unavailable_alert_s:
                     reasons.append("매매 프로세스 DB %s 실패 %.0f초째 (%d회, 마지막 오류 %s)" % (
                         label, elapsed, int(hdb.get(kind + "_fail_count") or 0), hdb.get("last_error") or "-"))
+        if start_failed_hb is not None:
+            sdb = start_failed_hb.get("db") if isinstance(start_failed_hb.get("db"), dict) else {}
+            reasons.append("매매 프로세스가 시작 중 DB 오류로 종료 (pid=%s, %s, 시작 시각 %s). 재시작해도 같은 오류면 "
+                           "신규 주문·취소 대조를 하지 못한다" % (
+                               start_failed_hb.get("pid") or "-",
+                               start_failed_hb.get("start_error") or sdb.get("last_error") or "-",
+                               start_failed_hb.get("started_at") or "-"))
         if not reasons:
             return None, readable
         last = st.get("last_ok") or {}
@@ -712,7 +719,11 @@ class Watchdog:
         # 2d) DB 장애 (item 72): 감시견 읽기 불가, 또는 매매 프로세스가 보고한 DB 쓰기·읽기 실패 지속
         hb_fresh = running and not starting and hb is not None and hb_err is None and not (
             hb.get("epoch") is not None and (now_epoch - float(hb["epoch"])) > self.heartbeat_stale_s)
-        db_inc, db_readable = self._db_unavailable(db, hb, hb_fresh, now_dt)
+        # item 72 (2단계): 매매 프로세스가 시작 중 DB 오류로 죽었으면(마지막 heartbeat 가 phase=start_failed) 바로 알린다.
+        # 시작 실패는 systemd 재시작마다 반복되고, 매 시도의 실패 지속 시간은 busy timeout 정도라 30초 기준에 닿지 않는다.
+        start_failed_hb = hb if (not running and hb is not None and hb_err is None
+                                 and hb.get("phase") == "start_failed") else None
+        db_inc, db_readable = self._db_unavailable(db, hb, hb_fresh, now_dt, start_failed_hb=start_failed_hb)
         if db_inc is not None:
             incidents.append(db_inc)
 

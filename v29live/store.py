@@ -68,6 +68,7 @@ class DbHealth:
         self._s = {
             "write_fail_since": None, "write_fail_count": 0,
             "read_fail_since": None, "read_fail_count": 0,
+            "probe_fail_since": None, "probe_fail_count": 0,
             "last_error": None, "last_error_at": None, "last_write_ok_at": None,
         }
 
@@ -78,7 +79,11 @@ class DbHealth:
             return time.time()
 
     def record(self, kind, error=None):
-        """kind: 'write' / 'read'. error 가 None 이면 성공."""
+        """kind: 'write' / 'read' / 'probe'. error 가 None 이면 성공.
+
+        'probe' 는 Store.probe_write 의 쓰기 잠금 확인이다. 그 성공은 probe 실패만 지운다: 잠금은 잡히지만 실제 쓰기가
+        다른 이유(디스크·I/O)로 실패하는 경우를 가리지 않게 write 실패는 실제 쓰기 성공만 지운다.
+        실제 쓰기 성공은 잠금도 잡혔다는 뜻이므로 probe 실패도 지운다."""
         now = self._now()
         with self._lock:
             s = self._s
@@ -86,12 +91,17 @@ class DbHealth:
                 if kind == "write":
                     s["write_fail_since"] = None
                     s["write_fail_count"] = 0
+                    s["probe_fail_since"] = None
+                    s["probe_fail_count"] = 0
                     s["last_write_ok_at"] = now
+                elif kind == "probe":
+                    s["probe_fail_since"] = None
+                    s["probe_fail_count"] = 0
                 else:
                     s["read_fail_since"] = None
                     s["read_fail_count"] = 0
                 return
-            key = "write" if kind == "write" else "read"
+            key = kind if kind in ("write", "probe") else "read"
             if s[key + "_fail_since"] is None:
                 s[key + "_fail_since"] = now
             s[key + "_fail_count"] += 1
@@ -155,7 +165,8 @@ class Store:
         self._tx_depth = 0
         self.health = DbHealth(clock)
         self.con = _TrackedConnection(
-            sqlite3.connect(path, isolation_level=None, timeout=10.0, check_same_thread=False), self.health)
+            sqlite3.connect(path, isolation_level=None, timeout=self.BUSY_TIMEOUT_MS / 1000.0,
+                            check_same_thread=False), self.health)
         self.con.execute("pragma journal_mode=wal")
         self.con.execute("pragma synchronous=" + synchronous)
         self.con.executescript(SCHEMA)
@@ -171,6 +182,41 @@ class Store:
     def close(self):
         with self._lock:
             self.con.close()
+
+    BUSY_TIMEOUT_MS = 10000
+    PROBE_TIMEOUT_MS = 200
+
+    def probe_write(self, lock_wait_s=0.5):
+        """item 72 (2단계): 쓰기 잠금을 잡을 수 있는지 짧게 확인한다 (BEGIN IMMEDIATE -> ROLLBACK, 데이터 변경 없음).
+
+        매매 프로세스는 쓰기를 시도해야만 DbHealth 에 쓰기 실패가 남는다. 미정리 주문이 없거나 장외라 쓰기가 없는 동안에도
+        다른 프로세스의 긴 쓰기 잠금을 heartbeat 로 알리기 위해 heartbeat 스레드가 부른다. 결과는 DbHealth 에 남는다
+        ('probe' 종류). Store 잠금을 lock_wait_s 안에 못 잡거나 트랜잭션 중이면 건너뛴다(None).
+        busy timeout 을 PROBE_TIMEOUT_MS 로 줄여 heartbeat 를 붙잡지 않고, 끝나면 되돌린다.
+        """
+        if not self._lock.acquire(timeout=lock_wait_s):
+            return None
+        try:
+            if self._tx_depth:
+                return None
+            raw = self.con._con      # 추적 대리 객체를 거치지 않는다: 결과는 'probe' 로만 남긴다
+            raw.execute("pragma busy_timeout=%d" % self.PROBE_TIMEOUT_MS)
+            try:
+                raw.execute("begin immediate")
+            except sqlite3.Error as e:
+                self.health.record("probe", e)
+                return False
+            else:
+                raw.execute("rollback")
+                self.health.record("probe")
+                return True
+            finally:
+                raw.execute("pragma busy_timeout=%d" % self.BUSY_TIMEOUT_MS)
+        except sqlite3.Error as e:
+            self.health.record("probe", e)
+            return False
+        finally:
+            self._lock.release()
 
     # kv
     def get(self, key, default=None):
