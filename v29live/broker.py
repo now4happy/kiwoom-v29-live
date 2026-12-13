@@ -48,6 +48,14 @@ def candidate_time(ymd, value):
     return None
 
 
+class _EarlyResult(Exception):
+    """_settle 안에서 대조를 일찍 끝낼 때 결과를 들고 나온다 (뒤의 로그 처리는 그대로 거친다)."""
+
+    def __init__(self, result):
+        super().__init__("early result")
+        self.result = result
+
+
 def _join(a, b):
     return "%s | %s" % (a, b) if a else b
 
@@ -334,7 +342,12 @@ class Broker:
                 return None
             now_dt = self.now()
             now_ts = now_dt.isoformat(timespec="seconds")
-            self.s.update_order(oid, last_watch_at=now_ts)
+            try:
+                self.s.update_order(oid, last_watch_at=now_ts)
+            except sqlite3.Error as e:
+                # item 72: 취소 전 비파괴 감시. DB 쓰기가 막히면 이 주기는 조회 없이 넘긴다(취소 시각·기한 판정은 settle 몫).
+                db_fail_log_.error("[ORDER-DB-FAIL] #%s 감시 시작 기록 실패: %s: %s", oid, type(e).__name__, e)
+                return WAIT, "감시 시작 DB 기록 실패 (%s)" % type(e).__name__
             no = _no(o["ord_no"])
             ymd = (o["bar_day"] or o["created_at"][:10]).replace("-", "")
             try:
@@ -375,7 +388,41 @@ class Broker:
         return DONE, qty, avg
 
     def settle(self, oid, own_qty, increment_checks=True):
-        """-> (DONE, qty, avg_px) / (WAIT, 사유) / (HALT, 사유)"""
+        """-> (DONE, qty, avg_px) / (WAIT, 사유) / (HALT, 사유)
+
+        item 72: DB 오류(잠금이 busy timeout 보다 길게 유지 등)가 대조 중 어디서 나도 예외로 끝내지 않는다.
+        감시 주기 시작 때의 기록(last_watch_at)이 실패해도 대조는 계속하고, 그 밖의 DB 오류는 _settle_db_error 가
+        아는 사실(취소 상태 불명·기한 초과)로 HALT/WAIT 를 정한다. 취소는 다시 보내지 않는다.
+        """
+        try:
+            return self._settle(oid, own_qty, increment_checks)
+        except sqlite3.Error as e:
+            return self._settle_db_error(oid, e)
+
+    def _settle_db_error(self, oid, err):
+        """DB 오류로 대조를 끝내지 못했을 때의 판정. DB 읽기도 실패하면 메모리의 취소 응답만 본다."""
+        db_fail_log_.error("[ORDER-DB-FAIL] #%s 주문 대조 중 DB 오류: %s: %s", oid, type(err).__name__, err)
+        mem = self._cancel_resp.get(oid)
+        o = None
+        try:
+            o = self.s.order(oid)
+        except sqlite3.Error as e2:
+            db_fail_log_.error("[ORDER-DB-FAIL] #%s 주문 읽기 실패: %s: %s", oid, type(e2).__name__, e2)
+        why = "DB 오류로 주문 대조 중단 (%s)" % type(err).__name__
+        if o is not None and o.get("state") in ("DONE", "BLOCKED", "REJECTED"):
+            return WAIT, "%s: 이미 %s 로 기록됨, 다음 감시에서 다시 확인" % (why, o["state"])
+        if (mem is not None and mem[0] == "UNKNOWN") or (o is not None and self._cancel_unconfirmed(o)):
+            return HALT, "%s, 취소 상태 불명 (자동 재취소 안 함, 수동 확인)" % why
+        if o is not None:
+            unknown = o["state"] in ("SENDING", "UNKNOWN", "NOT_FOUND") or (o["state"] == "HALT" and not o["ord_no"])
+            deadline = self.unknown_deadline(o) if unknown else self.cancel_deadline(o)
+            if deadline is not None and self.now() >= deadline:
+                return HALT, "%s (경과 시간 초과)" % why
+        elif mem is None:
+            return WAIT, "%s, 주문 읽기도 실패: 다음 감시에서 다시" % why
+        return WAIT, "%s: 다음 감시에서 다시" % why
+
+    def _settle(self, oid, own_qty, increment_checks=True):
         o = self.s.order(oid)
         if not o:
             return DONE, 0, 0.0
@@ -401,17 +448,6 @@ class Broker:
             risk = self.cfg["risk"]
             unknown = st in ("SENDING", "UNKNOWN", "NOT_FOUND") or (st == "HALT" and not o["ord_no"])
             deadline = self.unknown_deadline(o) if unknown else self.cancel_deadline(o)
-            upd = {"last_watch_at": now_ts}
-            if increment_checks:
-                upd["checks"] = checks
-            if not o.get("watch_deadline_at") and deadline is not None:
-                upd["watch_deadline_at"] = deadline.isoformat(timespec="seconds")
-            self.s.update_order(oid, **upd)
-            timed_out = deadline is not None and now_dt >= deadline
-            limit = risk["unknown_order_grace_bars"]
-            if not unknown:
-                limit += risk["cancel_wait_bars"]
-
             db_failed = []     # 이 호출에서 DB 쓰기가 한 번 실패했으면 부수 기록은 건너뛴다 (busy timeout 누적 방지)
 
             def bookkeeping(fn, *a, **kw):
@@ -424,6 +460,19 @@ class Broker:
                     db_fail_log_.error("[ORDER-DB-FAIL] #%s 주문 감시 기록 실패: %s: %s", oid, type(e).__name__, e)
                     return None
 
+            upd = {"last_watch_at": now_ts}
+            if increment_checks:
+                upd["checks"] = checks
+            if not o.get("watch_deadline_at") and deadline is not None:
+                upd["watch_deadline_at"] = deadline.isoformat(timespec="seconds")
+            # item 72: 감시 시작 기록은 부수 기록이다. DB 가 잠겨 실패해도 이 주기의 대조(키움 조회·HALT 판정)는 계속한다.
+            # (기한은 submitted_at/cancel_at 으로 메모리에서 다시 계산하므로 기록 실패가 기한을 늦추지 않는다.)
+            bookkeeping(self.s.update_order, oid, **upd)
+            timed_out = deadline is not None and now_dt >= deadline
+            limit = risk["unknown_order_grace_bars"]
+            if not unknown:
+                limit += risk["cancel_wait_bars"]
+
             def unresolved(reason, force_halt=False, query_err=False):
                 if not query_err:
                     bookkeeping(self.s.update_order, oid, query_fail_count=0, query_fail_since=None)
@@ -431,7 +480,7 @@ class Broker:
                     cur = self.s.order(oid)
                     full_reason = reason if not timed_out else "%s (경과 시간 초과)" % reason
                     if unknown and not cur["ord_no"]:
-                        self.s.claim_halt(oid, full_reason, now_ts, set_order_state=True)
+                        bookkeeping(self.s.claim_halt, oid, full_reason, now_ts, set_order_state=True)
                     return HALT, full_reason
                 return WAIT, reason
 
@@ -485,7 +534,21 @@ class Broker:
 
                 if o["state"] == "ACCEPTED":
                     dl_iso = self._total_budget_deadline_iso(o, now_dt)
-                    if self.s.claim_cancel(oid, now_ts, dl_iso):
+                    if db_failed:
+                        # 이 호출의 감시 시작 기록이 이미 DB 잠금으로 실패: 취소 의도 기록도 busy timeout 만큼 기다린 뒤
+                        # 실패할 것이므로 시도하지 않는다. 취소는 보류, 기한이 지났으면 HALT.
+                        raise _EarlyResult(unresolved("DB 쓰기 실패 중이라 취소 보류 (주문번호 %s)" % o["ord_no"],
+                                                      query_err=True))
+                    try:
+                        claimed = self.s.claim_cancel(oid, now_ts, dl_iso)
+                    except sqlite3.Error as e:
+                        # 취소 의도를 기록하지 못하면 취소를 보내지 않는다 (기록 없는 취소는 재시작 뒤 추적 불가).
+                        db_fail_log_.error("[ORDER-DB-FAIL] #%s 취소 의도 기록 실패, 취소 보류: %s: %s",
+                                           oid, type(e).__name__, e)
+                        db_failed.append(e)
+                        raise _EarlyResult(unresolved("취소 의도 DB 기록 실패로 취소 보류 (주문번호 %s, %s)" % (
+                            o["ord_no"], type(e).__name__), query_err=True))
+                    if claimed:
                         pending_logs.append(("info", "[CANCEL-SEND] #%s %s 주문번호 %s 시각=%s 제출=%s" % (
                             oid, o["code"], o["ord_no"], now_ts, o["submitted_at"])))
                         try:
@@ -541,18 +604,27 @@ class Broker:
                                                     force_halt=cancel_unknown)
                             else:
                                 avg = amt / qty if qty else 0.0
-                                self.s.mark_done(oid, qty, avg, now_ts)
-                                self._cancel_resp.pop(oid, None)
-                                if 0 < qty < o["qty"]:
-                                    pending_logs.append(("warning", "[PARTIAL] #%s %s %s/%s주 체결 @%.2f" % (
-                                        oid, o["code"], qty, o["qty"], avg)))
-                                result = (DONE, qty, avg)
+                                try:
+                                    self.s.mark_done(oid, qty, avg, now_ts)
+                                except sqlite3.Error as e:
+                                    # 정리는 확인됐지만 기록하지 못함: 원장 반영 없이 다음 감시에서 다시 확인·기록한다.
+                                    db_fail_log_.error("[ORDER-DB-FAIL] #%s 정리(DONE) 기록 실패: %s: %s",
+                                                       oid, type(e).__name__, e)
+                                    result = (WAIT, "정리 확인(%s주) 뒤 DB 기록 실패, 다음 감시에서 다시 기록" % qty)
+                                else:
+                                    self._cancel_resp.pop(oid, None)
+                                    if 0 < qty < o["qty"]:
+                                        pending_logs.append(("warning", "[PARTIAL] #%s %s %s/%s주 체결 @%.2f" % (
+                                            oid, o["code"], qty, o["qty"], avg)))
+                                    result = (DONE, qty, avg)
             except KiwoomError as e:
                 cur = self.s.order(oid)
                 fail_count = int(cur.get("query_fail_count") or 0) + 1
                 fail_since = cur.get("query_fail_since") or now_ts
                 bookkeeping(self.s.update_order, oid, query_fail_count=fail_count, query_fail_since=fail_since)
                 result = unresolved("주문 대조 조회 실패: %s" % e, force_halt=cancel_unknown, query_err=True)
+            except _EarlyResult as er:
+                result = er.result
         for lc in pending_logs:
             self.log(*lc)
         return result

@@ -218,8 +218,24 @@ class AlertDispatcher:
             self._wake.clear()
 
     def liveness_snapshot(self):
-        st = self.status_summary()
+        # item 72: heartbeat 스레드에서 부른다. 다른 스레드가 DB 잠금(busy timeout)을 기다리며 Store 잠금을 쥐고 있으면
+        # 기다리지 않고 마지막으로 읽은 값을 쓴다 (store_busy=True). heartbeat 가 멈추면 감시견은 원인 대신 멈춤만 본다.
+        busy = False
+        st = None
+        if self.s._lock.acquire(timeout=0.5):
+            try:
+                st = self.status_summary()
+                self._last_status = dict(st)
+            except sqlite3.Error:
+                busy = True
+            finally:
+                self.s._lock.release()
+        else:
+            busy = True
+        if st is None:
+            st = dict(getattr(self, "_last_status", None) or {"pending_count": None})
         return {
+            "store_busy": busy,
             "alive": self.is_running(),
             "async_mode": bool(self.async_mode),
             "sync_fallback_refused": int(self.sync_fallback_refused),

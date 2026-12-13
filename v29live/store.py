@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import threading
+import time
 from contextlib import closing
 
 SCHEMA = """
@@ -49,13 +50,112 @@ ALERT_MIGRATIONS = (
 )
 
 
+_WRITE_VERBS = ("insert", "update", "delete", "replace", "begin", "commit", "create", "alter", "drop")
+_READ_VERBS = ("select", "pragma", "with")
+
+
+class DbHealth:
+    """item 72: 이 프로세스의 SQLite 읽기·쓰기 실패를 기록한다 (DB 를 거치지 않는 메모리 상태).
+
+    매매 프로세스는 heartbeat 파일(DB 아님)에 이 값을 실어 보내고, 외부 감시견은 그것으로 'DB 쓰기 불가 지속'을
+    경보한다. WAL 에서는 다른 프로세스의 쓰기 잠금이 읽기를 막지 않으므로, 감시견의 읽기 전용 조회만으로는
+    쓰기 잠금을 볼 수 없다.
+    """
+
+    def __init__(self, clock=None):
+        self._clock = clock or time.time
+        self._lock = threading.Lock()
+        self._s = {
+            "write_fail_since": None, "write_fail_count": 0,
+            "read_fail_since": None, "read_fail_count": 0,
+            "last_error": None, "last_error_at": None, "last_write_ok_at": None,
+        }
+
+    def _now(self):
+        try:
+            return float(self._clock())
+        except Exception:
+            return time.time()
+
+    def record(self, kind, error=None):
+        """kind: 'write' / 'read'. error 가 None 이면 성공."""
+        now = self._now()
+        with self._lock:
+            s = self._s
+            if error is None:
+                if kind == "write":
+                    s["write_fail_since"] = None
+                    s["write_fail_count"] = 0
+                    s["last_write_ok_at"] = now
+                else:
+                    s["read_fail_since"] = None
+                    s["read_fail_count"] = 0
+                return
+            key = "write" if kind == "write" else "read"
+            if s[key + "_fail_since"] is None:
+                s[key + "_fail_since"] = now
+            s[key + "_fail_count"] += 1
+            s["last_error"] = "%s: %s" % (type(error).__name__, error)
+            s["last_error_at"] = now
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self._s)
+
+
+def _verb(sql):
+    head = sql.lstrip()[:16].lower()
+    for v in _WRITE_VERBS:
+        if head.startswith(v):
+            return "write"
+    for v in _READ_VERBS:
+        if head.startswith(v):
+            return "read"
+    return None     # rollback·savepoint·release: 성공해도 회복으로 보지 않는다
+
+
+class _TrackedConnection:
+    """sqlite3.Connection 대리 객체: execute/executescript 의 성공·실패를 DbHealth 에 남긴다. 나머지는 그대로 넘긴다."""
+
+    def __init__(self, con, health):
+        object.__setattr__(self, "_con", con)
+        object.__setattr__(self, "_health", health)
+
+    def execute(self, sql, *args):
+        kind = _verb(sql)
+        try:
+            cur = self._con.execute(sql, *args)
+        except sqlite3.Error as e:
+            self._health.record(kind or "write", e)
+            raise
+        if kind is not None:
+            self._health.record(kind)
+        return cur
+
+    def executescript(self, script):
+        try:
+            cur = self._con.executescript(script)
+        except sqlite3.Error as e:
+            self._health.record("write", e)
+            raise
+        return cur
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._con, name, value)
+
+
 class Store:
-    def __init__(self, path, synchronous="FULL"):
+    def __init__(self, path, synchronous="FULL", clock=None):
         if synchronous not in ("FULL", "NORMAL"):
             raise ValueError("synchronous 는 FULL/NORMAL")
         self._lock = threading.RLock()
         self._tx_depth = 0
-        self.con = sqlite3.connect(path, isolation_level=None, timeout=10.0, check_same_thread=False)
+        self.health = DbHealth(clock)
+        self.con = _TrackedConnection(
+            sqlite3.connect(path, isolation_level=None, timeout=10.0, check_same_thread=False), self.health)
         self.con.execute("pragma journal_mode=wal")
         self.con.execute("pragma synchronous=" + synchronous)
         self.con.executescript(SCHEMA)
@@ -312,4 +412,4 @@ class _Tx:
         return False
 
 
-__all__ = ["Store", "closing", "OPEN_STATES"]
+__all__ = ["Store", "DbHealth", "closing", "OPEN_STATES"]

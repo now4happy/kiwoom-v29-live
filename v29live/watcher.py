@@ -1,6 +1,7 @@
 """시세 폴링(minute_bars)·텔레그램과 독립적인 미정리 주문·취소 감시기 (전용 스레드·종목별 잠금)."""
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import sqlite3
 import threading
 import time
 
@@ -42,6 +43,17 @@ class CancelWatcher:
             self.log(level, msg, code)
         except Exception as e:
             logging.getLogger("v29live").error("watcher log failed: %s: %s | %s", type(e).__name__, e, msg)
+
+    def _try_write(self, oid, **kw):
+        """item 72: 감시 시작 때의 부수 기록(기한 저장). DB 잠금으로 실패해도 이 주기 감시는 계속한다.
+        기한은 submitted_at/cancel_at 으로 메모리에서 다시 계산되므로 저장 실패가 기한을 늦추지 않는다."""
+        try:
+            self.s.update_order(oid, **kw)
+            return True
+        except sqlite3.Error as e:
+            logging.getLogger("v29live").error("[ORDER-DB-FAIL] #%s 감시 기한 기록 실패(감시는 계속): %s: %s",
+                                               oid, type(e).__name__, e)
+            return False
 
     def _code_lock(self, code):
         return self._lock_for_code(code) if self._lock_for_code is not None else self._lock
@@ -141,8 +153,8 @@ class CancelWatcher:
                 with self._code_lock(code):
                     cur = self.s.order(oid)
                     if cur and not cur.get("watch_deadline_at"):
-                        self.s.update_order(oid, watch_deadline_at=deadline.isoformat(timespec="seconds"))
-                        o = self.s.order(oid)
+                        if self._try_write(oid, watch_deadline_at=deadline.isoformat(timespec="seconds")):
+                            o = self.s.order(oid)
             if not self._is_due(o, now_dt, watch_interval_s, cancel_after_s, deadline):
                 continue
             self._submit_bg_task(
@@ -247,8 +259,8 @@ class CancelWatcher:
                 unknown = st in ("SENDING", "UNKNOWN", "NOT_FOUND") or (st == "HALT" and not o.get("ord_no"))
                 deadline = self.broker.unknown_deadline(o) if unknown else self.broker.cancel_deadline(o)
                 if not o.get("watch_deadline_at") and deadline is not None:
-                    self.s.update_order(oid, watch_deadline_at=deadline.isoformat(timespec="seconds"))
-                    o = self.s.order(oid)
+                    if self._try_write(oid, watch_deadline_at=deadline.isoformat(timespec="seconds")):
+                        o = self.s.order(oid)
 
                 if not force and not self._is_due(o, now_dt, watch_interval_s, cancel_after_s, deadline):
                     return None

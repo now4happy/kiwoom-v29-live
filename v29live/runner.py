@@ -47,7 +47,8 @@ class Runner:
         self._unpersisted_halts = {}
         self._symbol_locks_guard = threading.Lock()
         self._symbol_locks = {}
-        self.store = Store(cfg["db_path"], cfg.get("db_synchronous", "FULL"))
+        self.store = Store(cfg["db_path"], cfg.get("db_synchronous", "FULL"),
+                           clock=lambda: self.now().timestamp())
         prefix = "" if self.mode == "real" else "[%s] " % self.mode.upper()
         self.tg = Telegram(cfg["telegram"], self.store, self.log, transport=tg_transport,
                            clock=lambda: self.now().timestamp(), prefix=prefix)
@@ -827,12 +828,29 @@ class Runner:
             q_errors = self.errors
             q_last_ok = self._last_quote_ok_at
             q_last_err = self._last_quote_error
-        try:
-            open_cnt = len(self.store.open_orders())
-            halts = self.halts()
-        except Exception:
-            open_cnt = None
-            halts = {}
+        # item 72: 다른 스레드가 DB 잠금(busy timeout 10초)을 기다리며 Store 잠금을 쥐고 있어도 heartbeat 는 멈추지 않는다.
+        # 그때는 DB 값 대신 마지막으로 읽은 값과 메모리 HALT 를 싣고, DB 상태는 DbHealth(메모리)로 알린다.
+        # 잠금 순서: Store 잠금을 쥔 채 Runner 잠금을 잡지 않는다 (다른 경로는 Runner/종목 잠금 -> Store 잠금 순서).
+        open_cnt = None
+        db_busy = False
+        db_halts = None
+        if self.store._lock.acquire(timeout=0.5):
+            try:
+                open_cnt = len(self.store.open_orders())
+                db_halts = dict(self.store.get("halts", {}))
+                self._hb_last_halts = dict(db_halts)
+            except Exception:
+                db_busy = True
+            finally:
+                self.store._lock.release()
+        else:
+            db_busy = True
+        halts = dict(db_halts if db_halts is not None else (getattr(self, "_hb_last_halts", None) or {}))
+        with self._lock:
+            for code, reason in self._unpersisted_halts.items():
+                halts.setdefault(code, reason)
+        db_health = self.store.health.snapshot()
+        db_health["store_busy"] = db_busy
         return {
             "pid": os.getpid(),
             "mode": self.mode,
@@ -861,6 +879,7 @@ class Runner:
             },
             "open_orders": open_cnt,
             "halts": halts,
+            "db": db_health,
         }
 
     def write_heartbeat(self, clean_shutdown=False):

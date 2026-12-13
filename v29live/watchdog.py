@@ -158,6 +158,7 @@ def _atomic_write_json(path, data):
 
 PROCESS_KEYS = ("PROCESS_DOWN", "PROCESS_HANG")
 WATCHDOG_OWN_KEYS = ("FALLBACK_OUTAGE", "DEADMAN_PING_FAIL")
+DB_KEY = "DB_UNAVAILABLE"
 RECOVERY_DISCLAIMER = "이 알림은 프로세스 재가동이나 주문 정합성을 확정하지 않습니다"
 
 
@@ -210,6 +211,9 @@ class Watchdog:
         # 취소 전송(kt10003) 한 번이 끝날 시간(키움 timeout)보다 넉넉히 둔다: 전송 중인 취소를 경보로 오판하지 않게.
         self.cancel_unconfirmed_grace_s = max(30.0, 2.0 * float((cfg.get("kiwoom") or {}).get("timeout_s", 10)))
         self.escalate_count = int(r.get("alert_failure_escalate_count", 3))
+        # item 72: DB 잠금·쓰기 실패가 이 시간 넘게 이어지면 DB_UNAVAILABLE. 매매 프로세스의 쓰기 실패 1회는 이미
+        # busy timeout(10초)만큼 잠겨 있었다는 뜻이다. 잠금이 아닌 읽기 오류(손상·권한·파일 없음)는 바로 알린다.
+        self.db_unavailable_alert_s = float(r.get("db_unavailable_alert_s", 30))
         self.poll_s = float(r.get("watchdog_poll_s", 10))
         self.cooldown_s = float(r.get("watchdog_alert_cooldown_s", 120))
         self.fallback_webhook = str(r.get("alert_fallback_webhook") or "").strip()
@@ -244,13 +248,14 @@ class Watchdog:
             "watchdog": {},
             "ping": {},
             "fallback_probe": {},
+            "db": {},
         }
 
     def _load_state(self):
         state = self._empty_state()
         data = _read_json(self.state_path)
         if data:
-            for k in ("active", "last_notified", "clearing", "watchdog", "ping", "fallback_probe"):
+            for k in ("active", "last_notified", "clearing", "watchdog", "ping", "fallback_probe", "db"):
                 state[k] = dict(data.get(k) or {})
             state["run"] = data.get("run") if isinstance(data.get("run"), dict) else None
             state["run_end"] = data.get("run_end")
@@ -462,27 +467,100 @@ class Watchdog:
                         out["cancel_unconfirmed"].append(
                             (row["id"], row["code"], row["ord_no"], (now_dt - ca).total_seconds()))
 
-            kv_alert = con.execute("select value from kv where key='alert_stats'").fetchone()
-            if kv_alert:
-                out["alert_stats"] = json.loads(kv_alert["value"])
-            kv_halts = con.execute("select value from kv where key='halts'").fetchone()
-            if kv_halts:
-                out["halts"] = json.loads(kv_halts["value"])
-            out["pending_alerts"] = int(
-                con.execute(
-                    "select count(*) from alerts where status in ('PENDING','FAILED','NO_CHANNEL')"
-                ).fetchone()[0]
-            )
-        except sqlite3.OperationalError as e:
+            # 이전 버전·부분 스키마 DB 에 없는 표는 건너뛴다 (없는 표를 '읽기 불가'로 보지 않는다).
+            tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+            if "kv" in tables:
+                kv_alert = con.execute("select value from kv where key='alert_stats'").fetchone()
+                if kv_alert:
+                    out["alert_stats"] = json.loads(kv_alert["value"])
+                kv_halts = con.execute("select value from kv where key='halts'").fetchone()
+                if kv_halts:
+                    out["halts"] = json.loads(kv_halts["value"])
+            if "alerts" in tables:
+                out["pending_alerts"] = int(
+                    con.execute(
+                        "select count(*) from alerts where status in ('PENDING','FAILED','NO_CHANNEL')"
+                    ).fetchone()[0]
+                )
+        except sqlite3.Error as e:
+            # item 72: 잠금뿐 아니라 손상(DatabaseError)·권한·열 수 없음도 '읽기 불가'로 돌려준다 (예외로 점검을 끝내지 않음).
             msg = str(e).lower()
             if "locked" in msg or "busy" in msg:
                 out["db_locked"] = True
             else:
-                out["db_error"] = str(e)
+                out["db_error"] = "%s: %s" % (type(e).__name__, e)
+        except ValueError as e:     # kv 의 JSON 손상
+            out["db_error"] = "%s: %s" % (type(e).__name__, e)
         finally:
             if con is not None:
-                con.close()
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
         return out
+
+    def _db_unavailable(self, db, hb, use_hb, now_dt):
+        """item 72: DB 를 읽을 수 없거나(감시견 관측) 매매 프로세스가 DB 쓰기·읽기 실패를 보고하면 경보 사건을 만든다.
+
+        - 감시견 읽기: 잠금(busy)은 db_unavailable_alert_s 넘게 이어질 때, 손상·권한·파일 없음은 바로.
+        - 매매 프로세스 보고(heartbeat 의 db): WAL 에서는 쓰기 잠금이 읽기를 막지 않아 감시견 읽기는 성공한다.
+          그래서 매매 프로세스가 DbHealth 로 남긴 쓰기 실패 지속 시간을 본다 (heartbeat 가 신선할 때만).
+        상태(state['db'])에 처음 관측 시각과 마지막 정상 읽기 요약을 둔다.
+        """
+        st = self._state.setdefault("db", {})
+        now_epoch = now_dt.timestamp()
+        # DB 파일이 없는 것은 감시견이 그 DB 를 한 번이라도 읽은 뒤에만 장애다 (첫 실행 전·DB 를 만들지 않는 시험 대역은 정상).
+        # 매매 프로세스는 heartbeat 를 쓰기 전에 DB 를 만든다(Runner.__init__ 의 Store).
+        vanished = not db["exists"] and bool(st.get("last_ok"))
+        readable = (db["exists"] or not vanished) and not db["db_locked"] and not db.get("db_error")
+        reasons = []
+        if readable and not db["exists"]:
+            st["read_fail_since"] = None
+        elif readable:
+            st["read_fail_since"] = None
+            st["last_ok"] = {
+                "at": now_dt.isoformat(timespec="seconds"),
+                "open_orders": db["open_orders"],
+                "cancel_unconfirmed": len(db["cancel_unconfirmed"]),
+                "halts": sorted(db["halts"] or {}),
+            }
+        else:
+            if st.get("read_fail_since") is None:
+                st["read_fail_since"] = now_epoch
+            elapsed = now_epoch - float(st["read_fail_since"])
+            if vanished:
+                reasons.append("감시견이 읽던 DB 파일이 없어짐 (%s)" % os.path.basename(self.db_path))
+            elif db.get("db_error"):
+                reasons.append("감시견 DB 읽기 오류 %.0f초째: %s" % (elapsed, db["db_error"]))
+            elif elapsed >= self.db_unavailable_alert_s:
+                reasons.append("감시견 DB 읽기 잠김 %.0f초째 (한도 %.0f초)" % (elapsed, self.db_unavailable_alert_s))
+        hdb = (hb or {}).get("db") if use_hb else None
+        if isinstance(hdb, dict):
+            for kind, label in (("write", "쓰기"), ("read", "읽기")):
+                since = hdb.get(kind + "_fail_since")
+                if since is None:
+                    continue
+                try:
+                    elapsed = now_epoch - float(since)
+                except (TypeError, ValueError):
+                    continue
+                if elapsed >= self.db_unavailable_alert_s:
+                    reasons.append("매매 프로세스 DB %s 실패 %.0f초째 (%d회, 마지막 오류 %s)" % (
+                        label, elapsed, int(hdb.get(kind + "_fail_count") or 0), hdb.get("last_error") or "-"))
+        if not reasons:
+            return None, readable
+        last = st.get("last_ok") or {}
+        tail = ("마지막 정상 읽기 %s: 미정리 주문 %s건, 취소 결과 미확정 %s건, HALT %s" % (
+            last.get("at"), last.get("open_orders", "-"), last.get("cancel_unconfirmed", "-"),
+            ",".join(last.get("halts") or []) or "없음") if last else "정상 읽기 기록 없음")
+        inc = {
+            "kind": DB_KEY,
+            "key": DB_KEY,
+            "severity": "critical",
+            "msg": "DB 장애: %s. %s. 이 동안 감시견은 주문 상태를 확인할 수 없고, 매매 프로세스는 DB 기록이 필요한 "
+                   "신규 주문·취소를 보내지 못한다. 계좌에서 미체결·체결을 직접 확인하세요" % ("; ".join(reasons), tail),
+        }
+        return inc, readable
 
     def detect(self, now=None):
         now_dt = now or self.now()
@@ -631,6 +709,13 @@ class Watchdog:
                            len(db["cancel_unconfirmed"]), oid, code, ord_no, age),
             })
 
+        # 2d) DB 장애 (item 72): 감시견 읽기 불가, 또는 매매 프로세스가 보고한 DB 쓰기·읽기 실패 지속
+        hb_fresh = running and not starting and hb is not None and hb_err is None and not (
+            hb.get("epoch") is not None and (now_epoch - float(hb["epoch"])) > self.heartbeat_stale_s)
+        db_inc, db_readable = self._db_unavailable(db, hb, hb_fresh, now_dt)
+        if db_inc is not None:
+            incidents.append(db_inc)
+
         # 3) 키움 조회 장애 및 시세 루프 정지 감지
         # 시작 중이면 heartbeat 는 이전 프로세스 것이므로 시세 루프 판단에 쓰지 않는다.
         q_loop = {} if starting else ((hb or {}).get("quote_loop") or {})
@@ -767,6 +852,8 @@ class Watchdog:
                 "open_orders": db["open_orders"],
                 "pending_alerts": db["pending_alerts"],
                 "db_locked": db["db_locked"],
+                "db_error": db.get("db_error"),
+                "readable": db_readable,
                 "halts": db["halts"],
             },
         }
@@ -920,6 +1007,8 @@ class Watchdog:
         if lifecycle is not None:
             kind, level, msg = lifecycle
             dropped = [k for k in active if k not in current_keys and k not in WATCHDOG_OWN_KEYS]
+            if not report["db"]["readable"]:
+                dropped = []    # DB 를 못 읽는 동안에는 이전 경보를 유지한다 (_clear_decision 의 keep)
             if restarted and dropped:
                 msg += " 이전 실행의 경보 해제(복구 아님): %s" % ",".join(sorted(dropped))
             notifications.append(self._notify(
@@ -928,7 +1017,8 @@ class Watchdog:
         for old_key in list(active):
             if old_key in current_keys:
                 continue
-            decision = self._clear_decision(old_key, proc_state, restarted, current_keys)
+            decision = self._clear_decision(old_key, proc_state, restarted, current_keys,
+                                            db_readable=report["db"]["readable"])
             if decision == "keep":
                 clearing.pop(old_key, None)
                 continue
@@ -967,7 +1057,7 @@ class Watchdog:
         return report
 
     @staticmethod
-    def _clear_decision(key, proc_state, restarted, current_keys):
+    def _clear_decision(key, proc_state, restarted, current_keys, db_readable=True):
         """감지 목록에서 사라진 경보 키를 어떻게 처리할지. 사라졌다는 사실만으로 RECOVERED 를 내지 않는다.
 
         - recover: 같은 프로세스가 RUNNING(생존신호 정상)인 상태에서 조건이 해소됨이 관측됨
@@ -978,6 +1068,10 @@ class Watchdog:
         if key in WATCHDOG_OWN_KEYS:
             # 감시견이 직접 관측하는 경로(대체 웹훅 점검·dead-man ping)는 매매 프로세스 상태와 무관하다.
             return "recover"
+        if not db_readable and key != DB_KEY:
+            # item 72: DB 를 못 읽으면 DB 에서 오는 조건(취소 미확정·조회 장애·기한 초과·미정리 주문)은 '사라진' 것이 아니라
+            # 안 보이는 것이다. 재시작으로 대체됐더라도 해제·복구 알림을 내지 않고 유지한다.
+            return "keep"
         if restarted:
             return "drop"
         if key == "PROCESS_HANG" and "PROCESS_DOWN" in current_keys:
