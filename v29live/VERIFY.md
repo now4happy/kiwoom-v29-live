@@ -933,5 +933,53 @@ time python3 -X utf8 -m unittest discover -s v29live/tests -t .
   `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.1s, HALT in memory`.
 
 ### 미실행 (이 단계까지)
-- 3단계 교차 검증 뒤의 최종 커밋 전체 실행: **미실행** (다음 워커가 이 절에 커밋별로 추가).
+- 3단계 교차 검증 뒤의 최종 커밋 전체 실행: 아래 「교차 검증 최종 커밋 `63d14a9`」에 기록.
 - Windows 실행, 실제 systemd 아래 DB 잠금 시험, 운영 크기 DB, 실제 외부 채널 사람 수신 확인, 실제 키움 주문 수명주기: **미검증**.
+
+### 교차 검증 최종 커밋 `63d14a9` (3/3단계, GCP 서버, Python 3.10.12, 작업 트리 깨끗함 `git status --porcelain` 0줄, 다른 시험 실행과 겹치지 않게 단독)
+
+```bash
+time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
+# Ran 221 tests in 368.216s
+# OK (skipped=1)
+# real 6m8.883s
+```
+- 건너뛴 1건: `test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` (`V29_REPRO_CSV` 미설정).
+- 실패 0, 오류 0. `cef946c` 의 220건 + 새 1건(`test_item72_crosscheck`) = 221건.
+- 같은 실행의 측정 출력: `[item71] lock held until released, busy timeout 10s: cancel->HALT(memory block) 10.1s, watch cycle 10.1s`,
+  `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.1s, HALT in memory`.
+- 이 기록을 담은 문서 커밋은 `63d14a9` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
+
+3단계에서 한 일 (이전 단계 보고는 믿지 않고 직접 확인):
+- `5001a2d` 전체 실행: `Ran 220 tests in 398.017s`, `OK (skipped=1)` (2단계 기록과 같은 건수).
+- 결함 주입 표본(`5001a2d` 를 `git archive` 로 뽑은 별도 사본에서 한 번에 하나씩, 저장소 작업 트리는 건드리지 않음):
+
+| 주입 | 결과 |
+|---|---|
+| G1 `_settle_db_error` 가 취소 상태 불명에서 HALT 대신 WAIT | `TestWatchStartWriteFailure` FAIL |
+| G2 취소 의도 기록 실패에도 취소 전송 | 통과 (같은 호출의 감시 시작 기록 실패 분기가 먼저 막음) |
+| G2b 「같은 호출에서 이미 쓰기 실패」 분기 제거 | 통과 (취소 의도 기록 실패 분기가 막음) |
+| G2 + G2b | `cancel sent without a recorded cancel intent` FAIL |
+| G3 probe 가 ROLLBACK 하지 않음 | probe 시험 FAIL |
+| G4 legacy_check report 의 `-wal`/`-shm` 거부 제거 | `TestLegacyCheck` FAIL |
+| G5 감시견이 `OperationalError` 만 잡음(손상 DB 의 `DatabaseError` 누락) | 손상 DB 시험 ERROR |
+| G6 감시기 `_try_write` 가 DB 오류를 다시 던짐(3096dc7 동작) | **모든 시험 통과** → 빈틈. `test_item72_crosscheck` 추가 뒤 ERROR |
+
+- 추가 시험 `tests/test_item72_crosscheck.py`(커밋 `9a91be8`): 감시 기한이 저장되지 않은 취소 결과 미기록 주문을 감시 시작 때
+  DB 쓰기 실패 상태로 감시 → 예외 없음, 같은 주기 HALT, 재취소 0, 신규 주문 0.
+- `9a91be8` 전체 실행에서 item 70 `test_watcher_pool_saturated_by_stalled_cancels_is_bounded` 가 1회 실패(`'CANCELING' != 'DONE'`).
+  로그: 정상 종목 취소 전송과 막힌 취소들의 HALT 가 같은 순간이고, 시험이 DONE 을 기다리지 않고 바로 단정한 뒤 정리(DB 닫힘)했다.
+  item 72 와 무관한 시험 경합. `63d14a9` 에서 DONE 을 최대 15초 기다린 뒤 같은 단정을 하도록 고침(단독 3회 OK, 위 전체 실행 OK).
+- 읽기 전용 확인(코드 읽기): 감시견은 `mode=ro` 로만 연다. legacy_check 는 원본·사본 모두 `mode=ro&immutable=1` 로 열고 쓰기 문이 없다
+  (사본 생성 때 새 사본 파일에만 `journal_mode=delete`). v29 DB 는 첫 커밋부터 WAL 이라 `-journal` 핫 저널은 해당 없음.
+- probe 는 매매 프로세스 자신의 연결에서 Store 잠금 아래 `BEGIN IMMEDIATE`→`ROLLBACK`(최대 0.2초 대기)만 한다. 다른 쓰기 프로세스는 없고
+  감시견 읽기는 WAL 이라 막히지 않는다.
+
+남은 관찰 (안전 방향, 수정 안 함):
+- 매매 프로세스 쓰기 실패(`write_fail_since`)는 실제 쓰기 성공만 지운다. 한 번의 긴(10초 이상) 잠금 뒤 30초 동안 쓰기가 없으면
+  잠금이 풀렸어도 `DB_UNAVAILABLE` 이 나갈 수 있다(오탐 방향, 다음 쓰기 성공 때 해소).
+- `_settle_db_error` 는 주문 읽기도 실패하고 메모리 취소 응답이 없으면 기한이 지났어도 WAIT 를 낸다. WAL 에서 읽기 실패는 손상·권한 등이며
+  그때는 감시견 `DB_UNAVAILABLE` 이 바로 나간다.
+- 감시견 `state['db'].read_fail_since` 는 상태 파일에 남는다. 감시견이 읽기 실패 중 멈췄다가 한참 뒤 다시 떠 첫 읽기가 잠깐 잠기면 바로 경보할 수 있다(오탐 방향).
+
+미검증 (이번에도): 실제 외부 채널 사람 수신 확인, 실제 키움 주문 수명주기, Windows 실행, 실제 systemd 아래 DB 잠금, 운영 크기 DB.
