@@ -1084,3 +1084,102 @@ time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
 - 참고(최종 아님): 작업 중 첫 전체 실행에서 `test_item72_db_outage.TestLegacyCheck` 2건이 실패했다(item 73 지시로 바뀐 종료 코드·WAL 처리).
   위 「바뀐 기존 시험 2건」대로 고친 뒤 이 실행에서 통과.
 - 이 기록을 담은 문서 커밋은 `faa1de5` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
+
+## item 73 — 2/3단계 시험·측정 (2026-12-13)
+
+구현 `faa1de5`·기록 `6ef9f09` 위. 이 단계 코드 커밋 `e7fba41`(시험 추가·`measure_db_lock.py systemd` 추가, 매매 코드 변경 없음).
+실전·모의 주문 0건, 실제 키움·텔레그램·외부 네트워크 0건, 실전 설정·DB·계좌·키 접근 0건(운영 DB 는 크기를 보려고도 열지 않음).
+기존 유닛·서비스·프로세스 변경 없음. systemd 는 시험 전용 접두사(`v29-item71-test-`)의 임시 사용자 유닛만 썼다. 부하 시험·재부팅·push 없음.
+
+### 실제 SQLite 장애로 다시 잰 것 (`tests/test_item73_ops.py`, Store·Broker·감시견 메서드 패치 없음)
+| 장애 | 만드는 법 | 결과 |
+|---|---|---|
+| 손상 | 매매 프로세스 연결이 열린 채 orders 루트 페이지를 0xff 로 덮고 다른 연결이 kv 한 행을 써 WAL 을 바꿈 (열린 연결의 페이지 캐시 무효화) | `Store.order` 가 실제 `DatabaseError: database disk image is malformed`. kv 는 읽힘. 기한 경과 → HALT(마지막으로 읽은 행 기준 "경과 시간 초과"), 메모리 차단, 신규 주문 0·취소 0(3분). 감시견 자체 읽기도 손상에 걸려 `DB_UNAVAILABLE` 즉시, 30초 뒤 `ORDER_UNVERIFIED`. 원래 페이지를 되돌리면(실제 복구) 취소 1건 → DONE 0주, 차단 해제, `RECOVERED:ORDER_UNVERIFIED`·`RECOVERED:DB_UNAVAILABLE`, HALT 는 유지. 기한 전 손상은 WAIT + 차단, 복구 뒤 대조로 해제·취소 0 |
+| 권한 | DB·`-wal`·`-shm` 을 `chmod 0` | 열린 연결(파일 설명자)에는 영향 없음: 오탐 HALT·차단·실패 기록 없음. 재시작은 `Store` 를 열지 못해 `OperationalError` 로 끝나고 키움 호출 0건. 권한 복구 뒤 재시작은 취소 1건·DONE |
+| 배타 잠금 | 다른 프로세스가 `locking_mode=EXCLUSIVE` + `begin exclusive` | 매매 프로세스 연결이 열려 있으면 WAL 에서 잡히지 않는다(잠금 프로세스가 `database is locked`). 매매 프로세스가 멈춘 사이 잡히면 재시작이 busy timeout(시험에서 0.3초로 줄임) 뒤 `database is locked` 로 끝나고 키움 호출 0건. 잠금 해제 뒤 재시작은 중복 취소 없이 DONE |
+
+그 밖에 `legacy_check`: 손상된 원본 `copy` 는 거부(`quick_check` 가 `DatabaseError` 를 냄, CLI 종료 코드 2)·사본·임시 폴더 없음·원본 해시 불변. WAL 꼬리가 잘린(비정상 종료 중 쓰다 만) 원본은 마지막 완료 커밋까지만 사본에 들어가고 `quick_check` ok. 원본 옆 `-journal`, 사본 경로가 원본·`-wal`·`-shm`·없는 폴더·옆에 `-wal` 있음 → 거부, 원본 불변. 실제로 연결을 연 서비스 + `--lock` → 거부(종료 코드 2). `report`: `cancel_pending` 이 2·-1·NULL·'1'·'abc' 여도 0 아님, 상태 철자 변형(`done`, `DONE `, ` ACCEPTED`, `Halt`, 빈 문자열) → 3, 미반영 DONE → 1. `measure_db_lock` systemd 모드는 표시 파일 없는 DB·시험 접두사가 아닌 유닛 이름을 systemd 를 부르기 전에 거부.
+
+### 결함 주입 (코드를 한 군데씩 바꿔 새 시험만 돌리고 `git checkout` 으로 되돌림)
+| # | 넣은 결함 | 실패한 새 시험 |
+|---|---|---|
+| D1 | `broker._settle_db_error` 가 마지막으로 읽은 행을 쓰지 않음(`seen = o`, b258dea 동작) | 손상·기한 경과 시험 (HALT 없음) |
+| D2 | `broker.db_block_reason` 이 차단 사유를 내지 않음 | 손상·기한 경과 시험 |
+| D3 | 감시견 `_unverified_incident` 가 항상 None | 손상·기한 경과 시험 (`ORDER_UNVERIFIED` 없음) |
+| D4 | `make_copy` 가 임시 폴더를 지우지 않음 | 손상 원본 거부 시험 |
+| D5 | `make_copy` 가 `-wal` 을 복사하지 않음 | WAL 꼬리 잘림 시험 |
+| D6 | `-journal` 거부 제거 | hot journal 시험 |
+| D7 | `report` 가 상태를 `strip().upper()` 로 정규화 | 상태 철자 변형 시험 |
+| D8 | `--lock` 거부 제거 | 실행 중 서비스 `--lock` 시험 |
+8건 모두 해당 시험이 실패했고 되돌린 뒤 `git status` 깨끗함.
+
+### 찾았지만 고치지 않은 빈틈 (교차 검증·구현 판단 몫)
+1. **`--lock` 경로 오타는 검사되지 않는다.** `_lock_held` 는 파일이 없으면 False. 락을 잡고 Store 를 연(쓰기 없음) 실행 중 서비스에서
+   `copy --lock <없는 경로>` 가 종료 코드 0 으로 사본을 만들었다(원본이 복사 중 바뀌지 않으면 해시 검사도 통과). 락 파일은 해제 뒤에도
+   남으므로(`lock.py`) "없는 락 파일 = 거부" 로 바꿀 여지가 있다. 지금 절차에서는 `--lock` 경로를 사람이 확인해야 한다.
+2. **`report` 가 `cancel_pending='abc'`(정수 아님)에서 예외로 끝난다**: `ValueError` 역추적, 종료 코드 1 (3 이 아님). 0 은 아니다.
+   `cancel_pending` 2·-1 은 `CANCELING_PENDING_0`(결과 기록됨) 으로 분류된다. 미정리 행이라 종료 코드는 1.
+3. **매매 프로세스 `DbHealth` 의 읽기 실패는 다른 표의 읽기 성공으로 지워진다.** orders 표만 손상되고 kv 가 읽히면 heartbeat 의
+   `read_fail_since` 가 곧 None 이 된다(손상 실험에서 관측). 이번 시험에서는 감시견 자체 읽기(`DB_UNAVAILABLE`)와 `ORDER_UNVERIFIED` 가
+   잡았지만, heartbeat 의 읽기 실패 지속만으로는 이 장애를 보지 못한다.
+4. `copy` 의 임시 폴더는 사본 폴더에 만든다. 사본을 원본과 같은 폴더로 지정하면 복사 중 원본 옆에 `.v29-legacy-stage-*` 가 잠깐 생긴다
+   (코드 읽기, 실행 확인 안 함). 절차는 다른 작업 폴더를 쓰라고 한다.
+
+### 운영 크기 DB·systemd 잠금 지연 측정 (`measure_db_lock.py`)
+**운영 크기는 가정이다.** 지시문·코드에 운영 DB 크기 근거가 없다(`measure_db_lock` 기본값도 "사람이 정한다"는 추정치). 기본값(주문 5만·이벤트
+20만·알림 2만)을 1× 로 두고 10×·20× 를 쟀다. 합성 DB 는 매번 만든 직후 재고 바로 지웠다(최대 495MB, 1GB 미만).
+GCP 서버(2코어, Python 3.10.12, SQLite WAL, synchronous=NORMAL), 시험 실행과 겹치지 않게 단독. 값은 한 번씩 잰 것(반복·분포 없음).
+
+| | 1× | 10× | 20× |
+|---|---|---|---|
+| 합성 DB 크기 | 24.3MB | 245.5MB | 494.9MB |
+| 잠금 중 Store 열기(재시작 첫 단계) | 0.002초 ok | 0.001초 ok | 0.001초 ok |
+| 잠금 중 `probe_write`(busy 0.2초) | 0.202초 False | 0.202초 False | 0.202초 False |
+| 잠금 중 `write_check`(busy 0.2초) | 0.203초 False | 0.203초 False | 0.203초 False |
+| 잠금 중 `Store.put`(운영 busy 10초) | 10.027초 `database is locked` | 10.025초 실패 | 10.028초 실패 |
+| 잠금 중 감시견식 읽기(미정리 주문 조회, 전체 훑기) | 0.018초 | 0.173초 | 0.291초 |
+| 해제 뒤 첫 put | 0.004초 | 0.003초 | 0.004초 |
+| `legacy_check copy` / `report` (WAL 없음) | 0.865초 / 0.648초 | 8.271초 / 5.956초 | 16.525초 / 11.561초 |
+
+위 줄은 잠금 프로세스가 측정 프로세스의 자식인 `measure`(15초 잠금). systemd 사용자 매니저 아래 임시 유닛이 잠금을 잡은 `systemd`(60초 잠금)는
+같은 연산이 같은 결과·같은 지연(감시견 읽기 외 차이 0.01초 이내, 감시견 읽기 20× 0.364초)이었다. systemd 쪽만 재는 값:
+
+| | 1× | 10× | 20× |
+|---|---|---|---|
+| `systemd-run --user` → 유닛이 잠금 획득 (첫 유닛 / 둘째 유닛) | 0.128 / 0.050초 | 0.086 / 0.049초 | 0.145 / 0.049초 |
+| `systemctl --user stop`(SIGTERM) 명령 시간 | 0.011초 | 0.010초 | 0.010초 |
+| stop 명령 → 기다리던 `Store.put` 성공 | 0.025초 | 0.025초 | 0.024초 |
+| `systemctl --user kill --signal=SIGKILL` 명령 시간 | 0.008초 | 0.009초 | 0.006초 |
+| SIGKILL 명령 → 기다리던 `Store.put` 성공 | 0.022초 | 0.023초 | 0.023초 |
+| 측정 뒤 남은 `v29-item71-test-dblock-*` 유닛 | 없음 | 없음 | 없음 |
+
+WAL 이 있는 사본: 1× DB + 체크포인트되지 않은 WAL 8.98MB(짝수 id 주문 갱신 + kv, `os._exit`) → `copy` 1.079초, `report` 0.539초.
+
+해석: 잠금 지연은 DB 크기와 무관하게 busy timeout(0.2초·10초)으로 정해진다. 잠금을 잡은 프로세스를 systemd 로 멈추면 약 0.025초 안에
+기다리던 쓰기가 성공한다. DB 크기에 비례하는 것은 감시견의 미정리 주문 조회(orders 전체 훑기, `state` 색인 없음)와 `legacy_check`
+copy/report 시간이다. 20× 에서도 감시견 읽기 0.3초대로 점검 주기(운영 10초)보다 작다.
+측정하지 않은 것: 시스템 유닛(root)·운영 유닛 아래 잠금, 운영 디스크·`synchronous=FULL` 의 fsync 지연, 실제 운영 DB 크기, 반복 측정의 분포.
+
+### 정리 확인 (측정·시험 뒤 직접 확인)
+- `systemctl --user list-units --all 'v29-item71-test-*'` 0건, `~/.config/systemd/user/` 에 `v29-item71-test-*` 파일 없음, `lab.py check` ok.
+- `/var/crash` 비어 있음. 측정에 쓴 임시 폴더·합성 DB·표시 파일·`-wal`/`-shm`·`.locked-flag` 없음. 측정·잠금 프로세스 남은 것 없음.
+- `/tmp` 의 `v29live-test-*`·`kiwoom-v29-verify-b258dea` 는 이 작업 시작 전부터 있던 다른 실행의 것이라 건드리지 않았다
+  (이 작업의 시험 실행이 새로 남긴 `v29live-test-*` 는 없음).
+
+### 남은 한계 (이 단계)
+- 손상 장애는 orders 루트 페이지 하나를 덮은 것 한 가지다. 디스크 I/O 오류(`disk I/O error`)·파일 시스템 가득 참은 실제로 만들지 않았다.
+- 실제 외부 채널 사람 수신 확인, 실제 키움 주문 수명주기, Windows 실행, 시스템(root) 유닛 아래 잠금: **미검증**.
+
+### 시험 커밋 `e7fba41` 전체 실행 (2/3단계, GCP 서버, Python 3.10.12, 작업 트리 깨끗함, 측정·다른 시험 실행과 겹치지 않게 단독)
+
+```bash
+time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
+# Ran 258 tests in 393.665s
+# OK (skipped=1)
+# real 6m34.028s
+```
+- 건너뛴 1건: `test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` (`V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀`).
+- 실패 0, 오류 0. `faa1de5` 의 246건 + 새 12건(`test_item73_ops`) = 258건.
+- 같은 실행의 측정 출력: `[item71] lock held until released, busy timeout 10s: cancel->HALT(memory block) 10.1s, watch cycle 10.1s`,
+  `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.0s, HALT in memory`.
+- 이 기록을 담은 문서 커밋은 `e7fba41` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
