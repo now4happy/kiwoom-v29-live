@@ -1,6 +1,6 @@
-# DEPLOY — kiwoom-v29-live 배포 준비 자료 (item 75)
+# DEPLOY — kiwoom-v29-live 배포 준비 자료 (item 75, item 76 정정)
 
-이 문서는 **배포 준비 자료**다. 이 문서를 만든 작업(item 75)에서는 서버 설치·systemd 설치·enable·start·실전 주문·조회 호출·
+이 문서는 **배포 준비 자료**다. 이 문서를 만든 작업(item 75·76)에서는 서버 설치·systemd 설치·enable·start·실전 주문·조회 호출·
 실제 DB 복사를 하지 않았다. 배포는 승인을 받은 사람이 이 문서와 `DEPLOY_CHECKLIST.md`(A~E 표)를 한 줄씩 대조하며 한다.
 칸이 하나라도 비거나 "결정 필요"가 남아 있으면 실전(`mode=real`)으로 시작하지 않는다.
 
@@ -20,8 +20,8 @@
 
 | 항목 | 값 |
 |---|---|
-| 코드 기준 커밋 | `6a1ef2b40508cab04792310d0531da126263f355` (item 74 교차 검증 통과, 세라핀 재검증 "준비 승인 대기 가능") |
-| 배포할 커밋 | item 75 교차 검증 뒤 보고되는 최종 커밋 (이 문서를 더한 커밋이라 이 문서 안에는 적을 수 없다). item 75 는 문서(`*.md`)만 바꾼다 |
+| 코드 기준 커밋 | `6a1ef2b40508cab04792310d0531da126263f355` (item 74 교차 검증 통과, 세라핀 재검증 "준비 승인 대기 가능"; item 75 최종 `3c90004a887a17aa59fb627161c316bc29bd33d3` 은 문서만 추가) |
+| 배포할 커밋 | item 76 교차 검증 뒤 보고되는 최종 커밋 (이 문서를 더한 커밋이라 이 문서 안에는 적을 수 없다). item 75·76 은 문서(`*.md`)만 바꾼다 |
 | 엔진 파일 | `v29live/engine_v29.py` sha256 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3` (원본 `src/v29.py` 무수정 사본, REPORT §0·§13) |
 | 프로그램 버전 문자열 | `kiwoom-v29-live v1` (`runner.py` `VERSION`). 텔레그램 🚀 버튼이 엔진 sha256 앞 12자리 `b8397fecc095` 를 보여 준다 |
 | Python | 서버 3.10 (이 저장소 시험은 3.10.12). 외부 패키지 없음 (`requirements.txt`) |
@@ -41,7 +41,7 @@ sha256sum v29live/*.py v29live/config.example.json v29live/systemd/*   # 아래 
 [실행 확인] 기준 커밋 작업 트리에서 `git rev-parse HEAD` → `6a1ef2b40508cab04792310d0531da126263f355`, `sha256sum` 결과가 아래 표와 같음.
 git 이 없는 배포본(압축 파일 등)이면 1.2 표의 sha256 만으로 대조한다.
 
-### 1.2 코드·템플릿 파일 sha256 (기준 커밋 6a1ef2b 기준, item 75 에서 바뀌지 않음)
+### 1.2 코드·템플릿 파일 sha256 (기준 커밋 6a1ef2b 기준, item 75·76 에서 바뀌지 않음)
 
 | 파일 | sha256 |
 |---|---|
@@ -90,6 +90,7 @@ python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --check
 ```
 종료 코드: 0 = 통과(`WARNING:` 줄은 하나씩 읽고 의도인지 기록), 1 = `BLOCKED:` 줄 있음(실전 시작 거부 사유), 2 = `설정 오류:`(검증 실패).
 `--check` 는 네트워크·키 파일·DB 를 쓰지 않는다 [실행 확인: 예시 설정 그대로 → 0 과 WARNING 4줄, 아래 2.2 의 실패 사례].
+**주의**: `--check` 가 종료 코드 0 으로 성공해도 **실제 계좌 일치 여부나 알림의 사람 수신을 확인하지 못하므로**, 2.1 표와 7절·`DEPLOY_CHECKLIST.md`(B1~B13)로 **설정값을 별도로 대조**해야 한다.
 
 ### 2.1 항목별 의미와 실전 값
 
@@ -114,7 +115,7 @@ python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --check
 | `market.bar_label` | `"auto"` | 분봉 시각 표기(봉 시작/끝) | `auto`. 모의에서 첫 봉 시각 확인 뒤 고정 가능 (REPORT §8, 미확인) | auto/start/end 밖 거부 |
 | `market.bar_settle_s`·`max_quote_age_s` | 3·75 | 봉 확정 대기·시세 최대 나이 | 유지 | 없음 |
 | `market.special_sessions` | `{"2027-01-04": ["10:00","15:30"]}` | 특별 장 시간 | 배포 시점 연간 일정과 대조 | 없음 |
-| `risk.daily_loss_limit_pct` / `_krw` | `5.0` / `null` | 일일 손실 한도 (아래 5절 결정 필요) | 승인된 값 | 둘 다 null 이면 거부 |
+| `risk.daily_loss_limit_pct` / `_krw` | `5.0` / `null` | 일일 손실 한도 (**새 주문을 멈추는 조건이지 실제 손실 최대치 보장 아님**, 5절) | 승인된 값 | 둘 다 null 이면 거부 |
 | `risk.max_consecutive_errors` | 5 | 연속 오류 시 새 주문 멈춤 | 유지 | 없음 |
 | `risk.min_cash_reserve_krw` | 0 | 매수 뒤 남길 예수금 (`broker.py`: 필요금액+이 값 > 주문가능금액이면 매수 안 함) | **결정 필요** (5절) | 없음 |
 | `risk.unknown_order_grace_bars`·`cancel_wait_bars` | 3·3 | 응답 불명·취소 대기 봉 수 | 유지 | 없음 |
@@ -139,8 +140,7 @@ python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --check
 | `telegram.input_timeout_s`·`confirm_timeout_s`·`poll` | 300·120·true | 숫자 입력 대기·확인 버튼 유효·메뉴 수신 | 유지 | 없음 |
 | `symbols[*]` | 475050, name, seed 1,000,000, core_ratio 0.19, KOSPI, etf true, enabled true | 종목·이름·시드·코어비율·시장·ETF 여부·사용 | 승인된 목록 | 코드 6자리, 중복 거부, seed 50만~10억 원 정수, ratio 0.05~0.40(없으면 0.19), market KOSPI/KOSDAQ, etf bool 필수 |
 
-`--check` 가 보지 않는 것: 계좌번호가 **맞는 계좌인지**, `unknown_order_link=halt` 인지, 웹훅이 **사람에게 도착하는지**, 키·토큰 파일
-내용·권한, `exclude_symbols` 가 완전한지. 이것들은 눈과 7절 체크리스트로 확인한다.
+`--check` 가 성공(종료 0)해도 확인하지 못하는 것: **실제 계좌번호와 일치하는지**, **알림(텔레그램·웹훅·ping)이 사람에게 실제로 도착하는지**, `unknown_order_link=halt` 인지, `allow_real_without_fallback_webhook=false` 인지, 키·토큰 파일 내용·권한, `exclude_symbols` 가 완전한지, `min_cash_reserve_krw` 결정 여부. 따라서 `--check` 통과와 별개로 2.1 표·7절 체크리스트·`DEPLOY_CHECKLIST.md` 로 설정값을 직접 대조한다.
 
 ### 2.2 `--check` 로 확인한 실패 사례 [실행 확인, 임시 폴더의 가짜 설정]
 
@@ -164,11 +164,15 @@ python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --check
 - 백업은 `legacy_check copy` 하나로만 만든다. `cp`, `sqlite3 <db> ".backup …"`, `-wal` 삭제·이동은 쓰지 않는다
   (`DEPLOY_CHECKLIST.md` C1 「WAL 작업 사본」).
 - **매매 서비스를 멈춘 상태에서** 한다. `--lock` 에는 **실제 서비스 설정 파일의 `lock_path` 값을 그대로** 준다 (4절).
-- **성공 판정**: 종료 코드 0 **이고** 두 줄이 출력돼야 백업이다:
+- **성공 판정**: 종료 코드 0 **이고** 두 줄이 출력돼야 성공한 백업이다:
   `작업 사본을 만들었습니다: <dst> (원본·WAL 은 열지도 바꾸지도 않음)` 와
   `원본 sha256=<64자>  WAL=<없음 | N바이트 sha256=<64자>>  사본 sha256=<64자>`.
-  종료 코드가 0 이 아니거나 sha256 줄이 없으면 **백업이 없는 것으로 본다** (도중에 죽으면 `--dst` 는 생기지 않는다.
-  사본 폴더에 `.v29-legacy-stage-*` 임시 폴더가 남을 수 있으니 확인 뒤 지운다).
+  **종료 코드 0 과 sha256 출력이 모두 없으면 성공한 백업으로 간주하지 않는다.** `copy` 는 임시 폴더(`.v29-legacy-stage-*`)에서
+  복사와 무결성·원본 해시 검사를 마친 뒤 마지막에 `_publish`(`os.link`/`os.rename`)로 `--dst` 를 내보낸다. 내보내기 전 단계에서
+  비정상 종료되면 `--dst` 가 생기지 않지만, **검사 완료 후 `--dst` 를 내보낸 직후부터 해시 출력·종료 직전 사이 경계에서 강제
+  종료(`SIGKILL`·전원 단절 등)되면 `--dst` 파일이 이미 남아 있을 수 있다** (`legacy_check.py` `_make_copy_locked`·`_publish`).
+  따라서 실패·중단 뒤에는 반드시 사본 폴더에 `--dst` 파일이 생겼는지와 `.v29-legacy-stage-*` 임시 폴더·파일이 남았는지를
+  직접 확인하고(남아 있으면 성공한 백업으로 쓰지 말고 정리 뒤 다시 실행), 정상 종료 뒤에만 `sha256sum <dst>` 를 대조한다.
 - 출력된 원본·WAL·사본 sha256 을 비공개 기록에 남기고, 끝난 뒤 `sha256sum <dst>` 가 출력의 사본 sha256 과 같은지 본다.
 - **기존 백업 DB 는 보존한다**: 이전 백업 폴더·파일을 지우거나 덮지 않는다. `--dst` 는 매번 새 파일 이름
   (예: `<백업폴더>/v29live-<YYYYMMDD-HHMM>.db`). 같은 이름이 있으면 `copy` 가 덮지 않고 거부한다(종료 2) [실행 확인].
@@ -200,7 +204,7 @@ sudo -u <서비스 사용자> python3 -X utf8 -m v29live.legacy_check copy \
     --src /var/lib/kiwoom-v29-live/v29live.db \
     --dst <백업폴더>/v29live-<YYYYMMDD-HHMM>.db \
     --lock /var/lib/kiwoom-v29-live/v29live.lock
-echo "exit=$?"                             # 0 이 아니면 백업 없음
+echo "exit=$?"                             # 0 이 아니거나 sha256 출력이 없으면 성공한 백업으로 간주 금지 (--dst·임시 파일 확인)
 sha256sum <백업폴더>/v29live-<YYYYMMDD-HHMM>.db   # 출력의 '사본 sha256' 과 같음
 ```
 
@@ -234,16 +238,19 @@ sha256sum <백업폴더>/v29live-<YYYYMMDD-HHMM>.db   # 출력의 '사본 sha256
 - `--clear-halt` 도 같은 락을 잡는다: 서비스가 실행 중이면 종료 코드 3 으로 거부된다 [실행 확인]. 즉 `--clear-halt` 는 서비스를 멈춘
   상태에서만 된다.
 - 감시견(`kiwoom-v29-live-watchdog`)은 DB 를 읽기 전용으로 연다. 락은 **점검마다 아주 잠깐 잡았다 바로 놓는다**
-  (`watchdog.py` `_default_lock_held`: 비차단 `flock` 으로 잡히면 "매매 프로세스 없음"으로 보고 바로 푼다) [코드 확인, 교차 검증].
+  (`watchdog.py:66-95` `_default_lock_held`: 비차단 `flock` 으로 잡히면 "매매 프로세스 없음"으로 보고 바로 푼다) [코드 확인, 교차 검증].
   그래서 감시견을 켜 둔 채 `copy --lock`·`--clear-halt` 를 하면, 드물게 그 순간과 겹쳐 "락이 잡혀 있음"(종료 2)·"이미 실행 중"(종료 3)으로
   거부될 수 있다. 안전 쪽 거부이므로 `systemctl status` 로 매매 서비스 정지를 다시 확인하고 다시 실행한다
   [교차 검증: 임시 폴더에서 감시견 점검 함수를 쉬지 않고 돌리는 동안 `SingleInstance` 획득이 2초에 6503회 중 970회 `AlreadyRunning`
-  → 겹침 자체는 재현. 실제 점검 주기(10초)에서의 빈도와 실제 유닛은 미재현].
+  → 겹침 자체는 재현. 실제 점검 주기(10초)에서의 빈도와 실제 운영 유닛은 미재현].
   복사 중에는 감시견이 복사 도구의 락 보유를 보고 매매 프로세스가 실행 중이라 볼 수 있다(하트비트가 오래되면 경보 가능).
-- 복사·`--clear-halt` 중 누가 매매 서비스를 시작하면 매매 프로세스는 종료 3 으로 끝나고 `RestartPreventExitStatus=2 3` 이라
-  **다시 시작하지 않는다**. 유닛은 failed 상태가 되어 `OnFailure` 알림이 갈 수 있다. 작업이 끝난 뒤 사람이 상태를 보고 다시 시작한다
-  [유닛·코드 분석, 미실행]. 감시견의 짧은 락 점검과 서비스 시작이 겹쳐도 같은 일이 생길 수 있다 (9절 질문 2): 시작 직후 `systemctl status`
-  로 active 인지 본다.
+- 복사·`--clear-halt` 중 누가 매매 서비스를 시작하거나, **감시견의 짧은 락 점검(`_default_lock_held`)과 매매 서비스 시작이 겹치면**,
+  매매 프로세스는 `SingleInstance` (`lock.py:14-30`)에서 `AlreadyRunning` 으로 거부되어 `__main__.py:67-71` 에서 종료 코드 3 으로 끝나고
+  `kiwoom-v29-live.service` 의 `RestartPreventExitStatus=2 3` (`kiwoom-v29-live.service:25`) 때문에 **자동으로 재시작하지 않는다**.
+  유닛은 failed 상태가 되어 `OnFailure` 알림(`kiwoom-v29-live-alert@%n.service`)이 갈 수 있다 [유닛·코드 분석, 임시 환경 락 경합 재현, 실제 운영 유닛 미검증].
+  따라서 **매매 서비스를 시작(또는 재시작)한 직후에는 반드시 사람이 아래 두 상태를 함께 확인**한다:
+  1. `systemctl status kiwoom-v29-live` → `active (running)` 인지 확인 (failed/exit-code 3 이면 로그로 다른 매매 프로세스가 실행 중이 아님을 확인한 뒤 사람이 다시 시작하고 재확인).
+  2. `systemctl status kiwoom-v29-live-watchdog` 및 `python3 -X utf8 -m v29live --config <설정> --watchdog-status` → 감시견 정상 동작·`process.state=RUNNING` 함께 확인.
 - **다른 쓰기 주체 통제 조건** (복사·복원·`--clear-halt` 동안):
   1. 배포 담당자 한 사람만 작업한다. 다른 세션·타이머·자동 업데이터가 매매 유닛을 시작하지 않는다(텔레그램 🚀 버튼은 재시작하지
      않는다: `runner.py` `system_info`).
@@ -258,8 +265,9 @@ sha256sum <백업폴더>/v29live-<YYYYMMDD-HHMM>.db   # 출력의 '사본 sha256
 | 항목 | 현재 동작(기본값) | 결정 필요 |
 |---|---|---|
 | 🚀 시스템 업데이트 버튼 | 버전·엔진 sha256 앞 12자리·모드·종목·상태만 보여 준다. **코드 실행·다운로드·배포·재시작 없음** (`telegram_bot.py` → `runner.py` `system_info`). 업데이트는 서버에서 사람이 배포·재시작 | 원작자처럼 git pull·재시작을 하게 할지, 한다면 승인 절차 (REPORT §12 질문 2). 결정 전까지 현재 동작 유지 |
-| 일일 손실 한도 기준 | 그날 그 종목 첫 점검 봉 시가 기준 엔진 자산 대비 손실(실현 + 평가 포함)의 합계가 `min(daily_loss_limit_krw, 시드 합계 × daily_loss_limit_pct%)` 를 넘으면 그날 **새 주문만** 멈춤, 알림. 취소·체결 대조는 계속. 날짜 키(`day_halt`)라 다음 날 자동으로 풀림. 템플릿: 5%, krw null (`runner.py` `check_daily_loss`) | 실현 손실만으로 할지, 값 (REPORT §12 질문 5). 한도는 이미 난 손실·갭 손실의 상한이 아니다 (REPORT §13) |
-| 예수금 공유 값 | `min_cash_reserve_krw=0`: 같은 계좌 예수금을 매직스플릿과 나눠 쓰고, v29 는 주문가능금액(`100stk_ord_alow_amt`)이 필요금액 이상이면 매수한다. 시드는 가상 장부라 예수금을 떼어 두지 않는다 | 남길 금액, 매직스플릿 종목 목록(`exclude_symbols`) (REPORT §12 질문 7). **정해질 때까지 실전 시작 안 함** (7절 R7·R8) |
+| 텔레그램 설정 변경 (시드·코어비율·종목 추가) | **초기 준비 단계 기본값: 텔레그램 설정 변경을 사용하지 않고 승인된 사람이 서버 설정 파일을 직접 변경한 뒤 `--check`·재시작** (`kiwoom-v29-live.service:29` `ProtectSystem=full`·`/etc` 권한 제한으로 `telegram_bot.py` → `runner.py` `request`/`add_symbol` → `config.py` `write_symbol_value`/`add_symbol` 이 `FILE_ERROR` 로 실패 가능, 7절 R12) | 추후 텔레그램 변경 기능을 쓸지(쓰려면 설정 위치·`ReadWritePaths=` 변경 및 **실제 시스템 유닛에서 별도 검증 필요**, 9절 질문 1). 코드·유닛은 바꾸지 않음 |
+| 일일 손실 한도 기준 | 그날 그 종목 첫 점검 봉 시가 기준 엔진 자산 대비 손실(실현 + 평가 포함)의 합계가 `min(daily_loss_limit_krw, 시드 합계 × daily_loss_limit_pct%)` 를 넘으면 그날 **새 주문만** 멈춤, 알림. 취소·체결 대조는 계속. 날짜 키(`day_halt`)라 다음 날 자동으로 풀림. 템플릿: 5%, krw null (`runner.py` `check_daily_loss`). **새 주문을 멈추는 조건이지 실제 손실 최대치를 보장하지 않는다** | 실현 손실만으로 할지, 값 (REPORT §12 질문 5). 기존 보유 포지션 추가 손실·가격 갭으로 한도를 넘는 손실 가능 (REPORT §13) |
+| 예수금 공유 값 | `min_cash_reserve_krw=0`: 같은 계좌 예수금을 매직스플릿과 나눠 쓰고, v29 는 주문가능금액(`100stk_ord_alow_amt`)이 필요금액 이상이면 매수한다. 시드는 가상 장부라 예수금을 떼어 두지 않는다 | 실전 전 **`min_cash_reserve_krw`**(남길 금액)와 **`exclude_symbols`**(다른 프로그램 종목 목록) 결정 필요 (REPORT §12 질문 7). **정해질 때까지 실전 시작 안 함** (7절 R7·R8) |
 | 체결 규칙 기대치 | 엔진·백테스트는 "다음 봉 시가가 지정가 이내일 때만 체결"(open). 실전은 60초 지정가라 봉 안에서 도달하면 체결 기회가 있어 체결이 더 많을 수 있다. 코드는 실제 체결 수량·가격을 그대로 엔진에 반영한다 | 백테스트 open/reach 중 무엇을 실전 기대치로 볼지 (REPORT §12 질문 9). 기대치와의 비교는 실전 기록으로만 가능 |
 
 ---
@@ -339,55 +347,51 @@ v29 가 다루는 종목(`symbols`)은 같은 계좌에서 다른 프로그램(�
 
 하나라도 비면 `mode=real` 로 시작하지 않는다. 각 줄의 결과(값 제외)를 비공개 기록에 남긴다. `DEPLOY_CHECKLIST.md` A~E 를 함께 한다.
 
-| # | 항목 | 확인 방법 | 상태 (item 75 시점) |
+| # | 항목 | 확인 방법 | 상태 (item 76 시점) |
 |---|---|---|---|
 | R1 | 배포 커밋·해시 | 1.1 명령, 시험 실패 0 (서버) | 미실행 (서버) |
-| R2 | 설정 검증 | `--check` 종료 0, BLOCKED 없음, WARNING 기록, 2.1 표 대조 (`unknown_order_link=halt`, `allow_real_without_fallback_webhook=false`, 세 경로 서로 다름, `account_no` 눈 대조) | 미실행 (실전 설정 없음) |
-| R3 | **외부 알림 사람 수신** | `sudo -u <서비스 사용자>` 로 `--fallback-test` → 사람이 받은 코드를 `--fallback-confirm <코드>` (`fallback_receipt.json` 생성 때문에 서비스 사용자로 실행) → `--watchdog-status` 의 `fallback_receipt.ok=true`. 텔레그램 "v29 시작" 수신. dead-man ping 끊김 알림이 사람에게 가는지 외부 서비스에서 시험 | **미검증** |
-| R4 | **실제 키움 주문 수명주기** | `mode=mock` 모의 계좌로 접수·부분체결·취소·취소 확인·정리(`settled_at`·`applied_at`·`filled_qty`)를 확인 | **미검증** (모의 자격증명 없음, 가짜 서버로만 시험) |
-| R5 | **systemd 유닛 설치·Restart** | 유닛 3개 설치·`CHANGE_ME_USER`·경로 교체, 감시견 먼저 시작, `Restart=`·`WatchdogSec`·`OnFailure`·`ExecStopPost` 동작을 시스템 매니저에서 확인 (D1~D7) | **미검증** (설치 안 함. 사용자 매니저 격리 실측만 item 71) |
+| R2 | 설정 검증·설정값 대조 | `--check` 종료 0, BLOCKED 없음, WARNING 기록. **`--check` 성공해도 계좌 일치·사람 수신은 못 보므로** 2.1 표·B2~B13 별도 대조 (`unknown_order_link=halt`, `allow_real_without_fallback_webhook=false`, 세 경로 서로 다름, `account_no` 눈 대조) | 미실행 (실전 설정 없음) |
+| R3 | **외부 알림 사람 수신** | `sudo -u <서비스 사용자>` 로 `--fallback-test` → 사람이 받은 코드를 `--fallback-confirm <코드>` (`fallback_receipt.json` 생성 때문에 서비스 사용자로 실행) → `--watchdog-status` 의 `fallback_receipt.ok=true`. 텔레그램 "v29 시작" 수신. dead-man ping 끊김 알림이 사람에게 가는지 외부 서비스에서 시험 | **여전히 미검증** |
+| R4 | **실제 키움 주문 수명주기** | `mode=mock` 모의 계좌로 접수·부분체결·취소·취소 확인·정리(`settled_at`·`applied_at`·`filled_qty`)를 확인 | **여전히 미검증** (모의 자격증명 없음, 가짜 서버로만 시험) |
+| R5 | **systemd 유닛 설치·Restart·시작 직후 상태 확인** | 유닛 3개 설치·`CHANGE_ME_USER`·경로 교체, 감시견 먼저 시작, 매매 시작 직후 `systemctl status kiwoom-v29-live`·`kiwoom-v29-live-watchdog`·`--watchdog-status` 함께 확인(종료 3 락 경합 시 자동 재시작 안 됨), `Restart=`·`WatchdogSec`·`OnFailure`·`ExecStopPost` 동작을 시스템 매니저에서 확인 (D1~D9) | **여전히 미검증** (설치 안 함. 사용자 매니저 격리 실측만 item 71) |
 | R6 | 텔레그램 전용 봇·방 | v29 전용 봇 토큰(`token_file`, 다른 봇과 공유 금지: 409 충돌), 전용 `chat_id`, `allowed_user_ids` 확정 | 결정 필요 |
-| R7 | `min_cash_reserve_krw` | 5절 결정값을 설정에 반영 | 결정 필요 |
-| R8 | `exclude_symbols` | 매직스플릿 등 같은 계좌 다른 프로그램 종목 목록 확정·반영 | 결정 필요 |
+| R7 | `min_cash_reserve_krw` | 5절 결정값을 설정에 반영 (실전 전 결정 필수) | 결정 필요 |
+| R8 | `exclude_symbols` | 매직스플릿 등 같은 계좌 다른 프로그램 종목 목록 확정·반영 (실전 전 결정 필수) | 결정 필요 |
 | R9 | 관리 종목 공유 금지 | v29 종목을 다른 프로그램·수동으로 거래하지 않는다는 운영 합의 (6.5) | 결정 필요 |
-| R10 | 5절 나머지 | 🚀 버튼 동작, 일일 손실 한도 기준, 체결 기대치 결정 (결정 전에는 현재 동작) | 결정 필요 |
-| R11 | DB 백업 | 3절 성공 출력·해시 기록, 기존 백업 보존, `report` 결과 대조 | 미실행 (실제 DB) |
-| R12 | 설정 파일 쓰기 가능 여부 | 아래 알려진 제한 참고. 텔레그램 설정 변경을 쓸지 결정 | 알려진 제한 (실제 유닛 미확인) |
+| R10 | 5절 나머지 | 🚀 버튼 동작, 일일 손실 한도 기준(새 주문만 멈추며 실제 손실 최대치 보장 아님), 체결 기대치 결정 (결정 전에는 현재 동작) | 결정 필요 |
+| R11 | DB 백업 | 3절 종료 코드 0·sha256 출력 확인·기록(없으면 `--dst`·임시 파일 확인, 백업 간주 금지), 기존 백업 보존, `report` 결과 대조 | 미실행 (실제 DB) |
+| R12 | 설정 파일 쓰기·텔레그램 변경 (기본값 정함) | 아래 운영 기본값: **초기 준비 단계에서는 텔레그램 설정 변경 미사용, 승인된 사람이 설정 수정 뒤 `--check`·재시작**. 실제 시스템 유닛에서의 쓰기 동작은 별도 검증 필요 | 초기 기본값 정함 / **실제 유닛 별도 검증 필요** |
 
-**R12 알려진 제한: 텔레그램 설정 변경이 `/etc` 설정 파일에 써지지 않는다** (item 75 교차 검증에서 확인 범위를 나눔):
+**R12 운영 기본값 및 알려진 제한: `/etc` 쓰기 제한 아래 텔레그램 설정 변경은 `FILE_ERROR` 로 실패할 수 있다** (item 75 교차 검증 확인, item 76 운영 기본값 정정):
 
-- **확인 (문서)**: 예시 매매 유닛은 `ProtectSystem=full` 이고 `ReadWritePaths=` 가 없다. 서버 systemd 249 의 `man systemd.exec` 는
+- **확인 (유닛·문서)**: 예시 매매 유닛(`kiwoom-v29-live.service:29`)은 `ProtectSystem=full` 이고 `ReadWritePaths=` 가 없다. 서버 systemd 249 의 `man systemd.exec` 는
   "If set to "full", the /etc/ directory is mounted read-only, too" 라고 적는다.
-- **확인 (코드)**: 텔레그램으로 시드·코어비율을 바꾸거나 종목을 추가하면 `config.write_symbol_value`·`add_symbol` 이 설정 파일 폴더
-  (`/etc/kiwoom-v29-live/`)에 `tempfile.mkstemp` 로 임시 파일을 만든 뒤 `os.replace` 한다(`_atomic_write`). `runner.py` `request`·
-  `add_symbol` 은 `OSError` 를 잡아 값을 바꾸지 않고 "설정 파일에 쓰지 못해 바꾸지 않았습니다/추가하지 않았습니다" 를 답하고 `settings_log`
-  에 `FILE_ERROR` 로 남긴다.
+- **확인 (코드)**: 텔레그램으로 시드·코어비율을 바꾸거나 종목을 추가하면(`telegram_bot.py:334-357` `on_confirm`) `runner.py:340-348` (`request`)·
+  `runner.py:368-377` (`add_symbol`) 이 `config.write_symbol_value` (`config.py:296-312`)·`config.add_symbol` (`config.py:329-335`) 을 부르고,
+  설정 파일 폴더(`/etc/kiwoom-v29-live/`)에 `tempfile.mkstemp` 로 임시 파일을 만든 뒤 `os.replace` 한다(`_atomic_write`, `config.py:315-326`).
+  `runner.py` `request`·`add_symbol` 은 `OSError` 를 잡아 값을 바꾸지 않고 "설정 파일에 쓰지 못해 바꾸지 않았습니다/추가하지 않았습니다" 를 답하고
+  `settings_log` 에 `FILE_ERROR` 로 남긴다.
 - **확인 (실행, 시스템 무변경)**: `unshare -rm`(사용자·마운트 이름공간) 안에서 가짜 설정 폴더를 읽기 전용 bind mount 로 만들고 가짜 서버
   Runner 로 `request`(시드 변경)·`add_symbol` 을 불렀다 → 둘 다 `[Errno 30] Read-only file system`, `FILE_ERROR` 2행, 설정 파일 바이트
   그대로, `.cfg-*` 임시 파일 없음, 메모리 시드 그대로. 같은 시험을 쓰기 가능 폴더에서 하면 `QUEUED`/`APPLIED`/`SAVED` 로 바뀜(대조군).
-- **미확인**: 실제 systemd 시스템 매니저로 띄운 유닛 안에서의 동작(유닛 설치·시작은 금지라 하지 않음).
+- **별도 검증 필요**: 실제 systemd 시스템 매니저로 띄운 유닛 안에서의 쓰기 가능 여부와 동작(유닛 설치·시작은 금지라 미확인).
 - **추가 분석 (미실행)**: `ProtectSystem` 이 없어도 서비스 사용자가 `/etc/kiwoom-v29-live/` 폴더에 쓰기 권한이 없으면(보통 root 소유)
   같은 `FILE_ERROR` 가 난다. 반대로 쓰기가 되면 `mkstemp` 때문에 설정 파일이 서비스 사용자 소유·0600 으로 바뀐다.
-- **운영 영향**: 안전 쪽 실패(값이 바뀌지 않음)지만 텔레그램 시드·코어비율 변경·종목 추가는 안 된다. 바꾸려면 서버에서 사람이 설정 파일을
-  고치고 `--check` 뒤 재시작한다(시작 때 설정 값이 저장 상태와 다르면 반영 대기열에 넣는다: `runner.py` `_start`).
-  유닛·코드는 바꾸지 않았다. 설정 위치·`ReadWritePaths=`·텔레그램 변경 기능 유지 여부는 Muse 질문으로 남긴다.
+- **초기 준비 단계 운영 기본값 (item 76)**: 코드·유닛을 고치지 않고, **초기 준비·배포 단계에서는 텔레그램 설정 변경(시드·코어비율 변경·종목 추가)을
+  사용하지 않으며, 승인된 사람이 서버에서 설정 파일을 직접 수정한 뒤 `--check` 검증 후 서비스를 재시작하는 방식을 기본값으로 한다**
+  (시작 때 설정 값이 저장 상태와 다르면 반영 대기열에 넣는다: `runner.py` `_start`). 추후 텔레그램 변경 기능을 쓰려면 실제 시스템 유닛에서
+  쓰기 권한·소유권 변경 동작을 **별도 검증**해야 한다(9절 질문 1).
 
 ## 8. 미검증으로 남는 것
 
-- 외부 알림(텔레그램·대체 웹훅·dead-man ping)의 **사람 수신**: 미검증. 가짜 transport·loopback 으로만 시험.
-- **실제 키움 주문 수명주기**(모의·실전): 미검증. 가짜 서버 시험으로 대체하지 않는다.
-- **systemd 유닛 설치·`Restart=`·`WatchdogSec`·`OnFailure`** 시스템 매니저 동작: 미검증 (파일 문법·사용자 매니저 격리 실측만).
+- **실제 외부 경보(텔레그램·대체 웹훅·dead-man ping)의 사람 수신**: 여전히 **미검증**. 가짜 transport·loopback 으로만 시험.
+- **실제 키움 주문 수명주기(접수·부분체결·취소·취소 확인)**(모의·실전): 여전히 **미검증**. 가짜 서버 시험으로 대체하지 않는다.
+- **운영 systemd 동작**(시스템 매니저에서의 실제 설치·`Restart=`·`RestartPreventExitStatus=2 3`·`WatchdogSec`·`OnFailure`·`ProtectSystem=full` 아래 `/etc` 설정 쓰기·감시견 락 경합): 여전히 **미검증** (파일 문법·사용자 매니저 격리 실측·`unshare -rm` 읽기 전용 mount 모의 실행만).
 - **Windows**(`msvcrt` 락 경로 포함): 실행하지 않음.
-- 이전 코드가 새 열이 붙은 DB 를 여는지(롤백): 미검증. `ProtectSystem=full` 아래 설정 파일 쓰기: 실제 systemd 유닛에서는 미검증
-  (systemd 문서·코드·읽기 전용 mount 모의 실행으로는 실패·`FILE_ERROR` 확인, 7절 R12).
-- 감시견의 짧은 락 점검과 복사·`--clear-halt`·서비스 시작이 겹치는 경합: 겹침 자체는 임시 폴더에서 재현, 실제 주기·실제 유닛에서는 미재현 (4절).
+- 이전 코드가 새 열이 붙은 DB 를 여는지(롤백): 미검증.
+- 감시견의 짧은 락 점검과 복사·`--clear-halt`·서비스 시작이 겹치는 경합: 겹침 자체는 임시 폴더에서 재현, 실제 주기·실제 운영 유닛에서는 미재현 (4절).
 
-## 9. Muse에게 묻는 질문 (item 75 교차 검증, 코드·유닛은 고치지 않음)
+## 9. Muse에게 묻는 질문 (item 75 교차 검증·item 76 정정, 코드·유닛은 고치지 않음)
 
-1. **텔레그램 설정 변경과 `ProtectSystem=full`** (7절 R12): 예시 매매 유닛에서는 `/etc/kiwoom-v29-live/config.json` 에 쓸 수 없어
-   텔레그램 시드·코어비율 변경·종목 추가가 `FILE_ERROR` 로 끝난다. (a) 텔레그램 설정 변경을 실전에서 쓰지 않고 서버에서 사람이 고친다,
-   (b) 설정 파일을 쓰기 가능한 곳(예: `StateDirectory`)으로 옮긴다, (c) `ReadWritePaths=/etc/kiwoom-v29-live` 를 더하고 폴더 소유자를
-   서비스 사용자로 한다 — 중 무엇으로 할지. (b)(c) 는 설정 파일이 서비스 사용자 소유·0600 으로 바뀌는 것도 함께 정해야 한다.
-2. **감시견의 짧은 락 점검** (4절): 감시견이 점검마다 매매 락을 비차단으로 잠깐 잡는다. 그 순간 매매 서비스가 시작되면 종료 3 으로 끝나고
-   `RestartPreventExitStatus=3` 때문에 다시 시작하지 않는다(락 겹침은 임시 폴더에서 재현, 실제 유닛 동작은 분석만). 확률은 작지만, 락 확인을 잡지 않는 방식
-   (예: 락 파일의 pid 와 `/proc` 확인)으로 바꿀지, 운영 절차(시작 직후 상태 확인)로 둘지.
+1. **텔레그램 설정 변경과 `ProtectSystem=full`** (5절·7절 R12): 초기 준비 단계에서는 **텔레그램 설정 변경을 사용하지 않고 승인된 사람이 서버 설정 파일을 직접 고친 뒤 `--check`·재시작**하는 방식을 기본값으로 정했다. 추후 텔레그램 변경 기능을 켜기 위해 (a) 사람 수정 전용으로 계속 둘지, (b) 설정 파일을 쓰기 가능한 곳(예: `StateDirectory`)으로 옮길지, (c) `ReadWritePaths=/etc/kiwoom-v29-live` 를 더하고 폴더 소유자를 서비스 사용자로 할지 — 중 무엇으로 할지. (b)(c) 를 택한다면 설정 파일이 서비스 사용자 소유·0600 으로 바뀌는 점과 **실제 시스템 유닛에서의 별도 검증**이 필요하다.
+2. **감시견의 짧은 락 점검** (4절): 감시견이 점검마다 매매 락을 비차단으로 잠깐 잡는다. 그 순간 매매 서비스가 시작되면 종료 3 으로 끝나고 `RestartPreventExitStatus=2 3` 때문에 다시 시작하지 않는다(락 겹침은 임시 폴더에서 재현, 실제 운영 유닛 동작은 분석만). 시작 직후 매매 유닛 상태(`systemctl status kiwoom-v29-live`)와 감시견 상태(`systemctl status kiwoom-v29-live-watchdog`·`--watchdog-status`)를 함께 확인하는 절차로 두고, 추후 락 확인을 잡지 않는 방식(예: 락 파일의 pid 와 `/proc` 확인)으로 바꿀지 여부.

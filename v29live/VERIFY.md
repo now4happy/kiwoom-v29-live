@@ -1498,3 +1498,41 @@ python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v
 - 실제 키움 주문 수명주기(모의·실전): 미검증. 가짜 서버 시험으로 대체하지 않음.
 - 실제 systemd 유닛 설치·`Restart=`·`WatchdogSec`·`OnFailure` 의 시스템 매니저 동작: 미검증 (설치 안 함).
 - Windows(`msvcrt` 락 경로), 이전 코드가 새 열이 붙은 DB 를 여는지(롤백 호환), `ProtectSystem=full` 실제 유닛 내 동작: 미검증.
+
+## item 76 — 세라핀 지적 4건·확인 사항 4건 문서 정정 (2026-12-13, 1/2단계)
+
+기준 커밋 `3c90004a887a17aa59fb627161c316bc29bd33d3` (item 75 최종, 코드·설정 템플릿·유닛은 `6a1ef2b40508cab04792310d0531da126263f355` 와 동일).
+수정한 파일: `v29live/DEPLOY_CHECKLIST.md`, `v29live/DEPLOY.md`, `v29live/VERIFY.md`(이 절).
+코드(`.py`), 설정 템플릿(`.json`), systemd 유닛(`.service`) 파일은 바꾸지 않았다.
+서버 설치·서비스 시작·재시작·실전 주문 0건·모의 주문 0건·실제 DB 복사 0건·비밀값/계좌번호 열람 및 기록 0건.
+
+### 정정 내역 및 코드·유닛 대조 근거
+
+1. **락 경합 후 자동 재시작 문서 충돌 정정**
+   - 근거: `v29live/systemd/kiwoom-v29-live.service:22-25` (`Restart=on-failure`, `RestartSec=30`, `RestartPreventExitStatus=2 3`, line 12 `OnFailure=kiwoom-v29-live-alert@%n.service`), `v29live/__main__.py:67-71` (`AlreadyRunning` 시 종료 코드 `3` 반환).
+   - 정정: `DEPLOY_CHECKLIST.md` C 「WAL 작업 사본」의 "systemd `Restart=` 가 있으면 복사가 끝난 뒤 다음 재시도에서 뜬다"는 충돌 문구를 제거하고, 종료 코드 3 에서는 `RestartPreventExitStatus=2 3` 으로 자동 재시작하지 않음을 명시. 복사·점검 뒤 사람이 서비스를 다시 시작하고 유닛 상태를 확인하는 절차(D8·E1)와 `DEPLOY.md` 4절을 일치시킴.
+2. **백업 중 강제 종료 단정 정정**
+   - 근거: `v29live/legacy_check.py:216-227` (`_make_copy_locked` 가 `_publish(out, dst)` 뒤 `published = True` 를 설정하나, `_publish` 내부 `os.link`/`os.rename` 완료 직후부터 line 509-513 해시 출력·`EXIT_OK` 직전까지의 `SIGKILL`·전원 단절 경계는 `except BaseException:` 으로 회수 불가), `legacy_check.py:240-251` (`_publish`), `legacy_check.py:508-513`.
+   - 정정: `DEPLOY_CHECKLIST.md` C 「WAL 작업 사본」 및 `DEPLOY.md` 3.1·3.3 에서 "도중에 죽으면 `--dst` 는 생기지 않는다"는 단정 서술을 수정해, 내보내기 전 비정상 종료 시에는 `--dst` 가 생기지 않지만 검사 완료 후 `--dst` 공개 직후 경계에서 강제 종료되면 `--dst` 가 남아 있을 수 있음을 명시. **종료 코드 0 과 sha256 출력이 없으면 성공한 백업으로 간주하지 말고 사본 폴더의 `--dst` 와 `.v29-legacy-stage-*` 임시 파일을 확인**하도록 정정.
+3. **텔레그램 설정 변경과 권한 (초기 준비 기본값 확정)**
+   - 근거: `v29live/systemd/kiwoom-v29-live.service:29` (`ProtectSystem=full`, `ReadWritePaths=` 없음), `v29live/telegram_bot.py:334-357` (`on_confirm`), `v29live/runner.py:340-348` (`request` `FILE_ERROR`), `v29live/runner.py:368-377` (`add_symbol` `FILE_ERROR`), `v29live/config.py:296-335` (`write_symbol_value`, `_atomic_write`, `add_symbol`).
+   - 정정: `DEPLOY_CHECKLIST.md`(B13·D9) 및 `DEPLOY.md`(5절·7절 R12·9절 질문 1)에 `/etc` 쓰기 제한으로 텔레그램 설정 변경이 `FILE_ERROR` 로 실패할 수 있음을 반영하고, **초기 준비 단계에서는 텔레그램 설정 변경을 사용하지 않고 승인된 사람이 설정을 변경(`--check`·재시작)하는 방식을 기본값**으로 명시. **실제 시스템 유닛에서의 쓰기 동작은 별도 검증 필요**로 표시(코드·유닛 무변경).
+4. **감시견과 매매 락 경합 및 시작 직후 상태 확인 절차**
+   - 근거: `v29live/watchdog.py:66-95, 197, 655` (`_default_lock_held` 비차단 `flock`), `v29live/lock.py:14-30` (`SingleInstance.acquire`), `v29live/__main__.py:67-71` (종료 코드 `3`), `v29live/systemd/kiwoom-v29-live.service:25` (`RestartPreventExitStatus=2 3`).
+   - 정정: `DEPLOY_CHECKLIST.md`(C 「복사 전후 확인」 (e)·D8·E1) 및 `DEPLOY.md`(4절·7절 R5·9절 질문 2)에 감시견의 짧은 락 점검과 매매 서비스 시작이 겹치면 종료 코드 3 으로 끝나고 자동 재시작되지 않을 수 있음(임시 환경 재현, 운영 유닛 미검증)을 반영하고, **시작 직후 `systemctl status kiwoom-v29-live` 와 `systemctl status kiwoom-v29-live-watchdog` 및 `--watchdog-status` 를 함께 확인하는 절차**를 명시.
+5. **세라핀 확인 사항 4건 반영 (`DEPLOY.md`·`DEPLOY_CHECKLIST.md`)**
+   - `--check` 가 성공(종료 0)해도 실제 계좌 일치나 알림의 사람 수신을 확인하지 못하므로 설정값을 별도로 대조해야 함을 `DEPLOY.md` 2절·R2 및 `DEPLOY_CHECKLIST.md` B1 에 명시.
+   - 일일 손실 한도는 새 주문을 멈추는 조건이지 실제 손실 최대치를 보장하지 않음을 `DEPLOY.md` 2.1·5절·R10 및 `DEPLOY_CHECKLIST.md` B7 에 명시 (`runner.py:830-856` `check_daily_loss`).
+   - 실전 전 `min_cash_reserve_krw` 와 다른 프로그램의 `exclude_symbols` 결정이 필요함을 `DEPLOY.md` 2.1·5절·R7·R8 및 `DEPLOY_CHECKLIST.md` B3·B6 에 유지·보강.
+   - 실제 외부 경보의 사람 수신, 운영 systemd 동작, 실제 키움 접수·부분체결·취소 수명주기가 여전히 미검증임을 `DEPLOY.md` R3~R5·8절 및 `DEPLOY_CHECKLIST.md` 「미검증으로 남는 것」에 명시.
+
+### 확인 (문서 정정 후 비코드 변경 확인)
+
+- `git diff --stat 3c90004 -- . ':(exclude)*.md'` 및 `git diff --stat 6a1ef2b -- . ':(exclude)*.md'` 로 코드·설정 템플릿·유닛 파일 무변경 확인(2단계 교차 검증 워커가 전체 테스트·독립 대조 및 `main` push 수행).
+- 실전 주문 0건, 모의 주문 0건, 실제 DB 복사 0건.
+
+### 미검증 (이번에도)
+
+- 실제 외부 경보(텔레그램·대체 웹훅·dead-man ping)의 사람 수신: 미검증.
+- 운영 systemd 동작(시스템 매니저 설치·`Restart=`·`RestartPreventExitStatus=2 3`·`WatchdogSec`·`OnFailure`·`ProtectSystem=full`·감시견 락 경합): 미검증.
+- 실제 키움 접수·부분체결·취소·취소 확인 수명주기(모의·실전): 미검증.
