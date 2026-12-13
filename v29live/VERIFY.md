@@ -1281,3 +1281,74 @@ time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
   `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.1s, HALT in memory`.
 - 실행 뒤 시험용 사용자 유닛 `v29-item71-test-*` 0건.
 - 이 기록을 담은 문서 커밋은 `c6c4962` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
+
+## item 74 — 2/3단계 시험 보강 (2026-12-13)
+
+기준: 구현 커밋 `66ec4df` (기준 `9a01fc6`). 가짜 객체·임시 SQLite·임시 락 파일만 썼다. 실전 설정·DB·계좌·키·서비스·유닛·프로세스는
+건드리지 않았고 주문·서버 적용·push 는 하지 않았다.
+
+### 새 시험 `tests/test_item74_edges.py` (20건, 커밋 `e16c06d` 17건 + `1d1cc48` 3건)
+
+| 묶음 | 확인한 것 |
+|---|---|
+| settled_at·applied_at 조합 | 각각 NULL / `''` / 공백 / 탭·줄바꿈 / 값 의 25개 조합: settled 없음 → 3 (applied 유무 `applied_missing` 로 따로), settled 있고 applied 없음 → 1, 둘 다 있음 → 0. CLI 종료 코드는 대표 4조합 |
+| 섞인 경우 | 미반영(1)+정리 시각 없는 DONE(3) → 3, 두 목록 모두 채움. DONE 이 아닌 행(ACCEPTED·CANCELED·REJECTED·SENDING)은 settled 없음으로 잡지 않음 |
+| 정상 DONE | `Store.mark_done` → `mark_applied` 실제 경로로 끝난 DONE(전부·부분·0 체결) → 0 (모듈·CLI). `mark_done` 만 → 1 |
+| filled_qty·qty 이상값 | integer 친화성 열에서 `1.0`·`'1.0'`·`' 1'`·`'1e0'`·`'1'` 은 sqlite 가 정수 1 로 저장 → 0. `1.5`·`'1.5'`·`'one'`·`''`·`' '`·blob·`1e300`·`-0.5`·qty 초과(int64 최대) → 3. 미정리 주문 행에서도 비정상 filled_qty → 3. 형 친화성 없는 구버전 열에서 `1.0`(REAL)·`'1'`(TEXT)·qty `2.0`·`'2'` → 3 |
+| 구버전 스키마 | settled_at·applied_at·filled_qty·qty·state 열을 하나씩 뺀 표 → 3 (`schema_missing` 에 열 이름, 예외 없음). kv 표 없음 → 3 |
+| 별도 프로세스 copy | `copy` CLI 를 별도 프로세스로 돌리고 바이트 복사·사본 해시·백업·최종 원본 해시 단계마다 멈춘 채 또 다른 프로세스의 `SingleInstance` 시작 → 모두 거부(7), 끝나면 시작 가능 |
+| 풀림 | SIGKILL(복사·백업·최종 단계) 뒤, OSError·KeyboardInterrupt·예상 못 한 오류(CLI 3) 뒤, 앞 단계 거부 뒤 → 시작 가능 |
+| 경로 | 없는 폴더의 lock 경로·폴더·읽기 권한 없음 → 거부, 아무것도 만들지 않음. 락 파일을 가리키는 심볼릭 링크 → 같은 락을 쥐어 원래 경로·링크 경로 시작 모두 막힘, 서비스가 쥐고 있으면 링크로도 거부. 끊긴 링크 → 거부하고 대상 파일을 만들지 않음. 폴더 링크 → 거부 |
+| 락 파일 불변 | copy 전후 락 파일 내용(pid)·inode·크기·mtime·권한 불변 |
+| 결함 수정 회귀 (`1d1cc48`) | 백업·최종 단계에서 SIGKILL → `--dst` 없음(임시 폴더만). 복사 중 남이 `--dst` 를 만들면 덮어쓰지도 지우지도 않고 거부. 결과 sha256 = 실제 사본 |
+
+### 찾은 결함과 수정 (커밋 `1d1cc48`, 별도 커밋)
+
+- `copy` 가 sqlite backup 으로 `--dst` 에 직접 썼다. 백업 뒤·최종 원본 해시 검사 전에 SIGKILL 되면 **검사받지 않은 사본이 성공한
+  사본과 같은 이름으로 남았다** (`66ec4df` 에서 재현: 최종 단계 kill 뒤 `v29-work.db` 존재). 백업 도중이면 덜 쓴 파일이 남을 수 있다.
+  또 복사 중 남이 `--dst` 를 만들면 그 파일에 백업한 뒤 오류 경로에서 지웠다.
+- 수정: 사본을 임시 폴더 안에서 만들고 최종 검사를 통과한 뒤에만 하드 링크(못 쓰면 존재 확인 뒤 rename)로 `--dst` 에 내보낸다.
+  이미 있으면 거부하고 그대로 둔다. 오류 경로는 이 호출이 내보낸 사본만 지운다. DEPLOY_CHECKLIST 에 "죽으면 `--dst` 없음,
+  `.v29-legacy-stage-*` 가 남으면 확인 후 지움" 을 적었다.
+- 회귀 시험 2건(`test_sigkill_leaves_no_unverified_copy` 최종 단계, `test_dst_appearing_during_copy_is_not_overwritten_or_removed`)은
+  수정 전 코드(`e16c06d` 의 legacy_check.py)에서 실패·오류, 수정 뒤 통과.
+
+### 결함 주입 (legacy_check.py 를 한 군데씩 바꿔 `test_item74_edges`·`test_item74` 31건을 돌리고 원래대로 되돌림, `e16c06d` 기준)
+
+| 주입 | 결과 |
+|---|---|
+| D1 빈·공백 문자열을 시각 없음으로 보지 않음 | 실패 2 (matrix, blank) |
+| D2 settled 없음을 applied 도 없을 때만 잡음 | 실패 2 |
+| D3 실수를 정수로 인정 | 실패 3 |
+| D4 filled_qty 를 DONE 에만 검사 | 실패 1 |
+| D5 락을 잡자마자 놓음 (기준 동작) | 실패 10 |
+| D6 락 파일을 O_CREAT 로 엶 | **통과 (잡지 못함)**: `_check_lock_path` 가 먼저 없는 경로를 거부하므로 관찰할 수 없다. 확인과 열기 사이 경합에서만 차이가 나는 사실상 동등 변이 |
+| D7 copy 가 락 파일에 pid 를 씀 | 실패 11 |
+| D8 fd 를 닫지 않음 (락 누수) | 실패 4·오류 2 |
+| D9 정리 시각 없는 DONE 을 판단 불가에서 뺌 | 실패 5 |
+| D10 settled_at 을 필수 열에서 뺌 | 실패 1 |
+| D11 없는 lock 경로를 '락 없음'으로 통과 | 실패 3 |
+
+### 미검증 (코드·시험만으로 완료 처리할 수 없음)
+
+- **사람의 외부 알림(텔레그램 등) 실제 수신**: 미검증. 가짜 전송 함수만 썼다.
+- **실제 키움 주문 수명주기**(접수·체결·취소·정리가 실전 서버에서 DB 의 settled_at·applied_at·filled_qty 로 이어지는지): 미검증.
+  가짜 서버 시험으로 대체하지 않았다.
+- Windows(`msvcrt`) 락 경로: 이 서버(Linux)에서 실행하지 않음.
+- systemd 가 복사 중 `Restart=` 로 재시작을 시도하는 실제 유닛 동작: 실행하지 않음(유닛·서비스 변경 금지). 같은 `SingleInstance` 호출을
+  별도 프로세스에서 한 것으로 갈음.
+- 시험용 사용자 유닛 `v29-item71-test-*`: 사용자 유닛 폴더에 파일 0개. `systemctl --user` 목록은 이 세션에서 사용자 버스에 연결할 수 없어(`DBUS_SESSION_BUS_ADDRESS` 없음) 확인하지 못함. `/tmp/v29live-test-*` 4개는 이 실행과 시각이 달라 이 실행이 남긴 것이 아니며 건드리지 않았다.
+
+### 시험 보강 최종 코드 커밋 `1d1cc48` 전체 실행 (GCP 서버, Python 3.10.12, 작업 트리 깨끗함 `git status --porcelain` 0줄, 다른 시험 실행과 겹치지 않게 단독)
+
+```bash
+time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
+# Ran 312 tests in 377.570s
+# OK (skipped=1)
+# real 6m17.899s
+```
+- 실행 312, 통과 311, 건너뜀 1, 실패 0, 오류 0. `c6c4962` 의 278건 + 구현 `test_item74` 14건 + 이 단계 `test_item74_edges` 20건.
+- 건너뛴 1건: `test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` (`V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀`).
+- 같은 실행의 측정 출력: `[item71] lock held until released, busy timeout 10s: cancel->HALT(memory block) 10.1s, watch cycle 10.1s`,
+  `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.1s, HALT in memory`.
+- 이 기록을 담은 문서 커밋은 `1d1cc48` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
