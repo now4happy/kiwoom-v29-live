@@ -1457,3 +1457,44 @@ python3 -X utf8 -m unittest discover -s v29live/tests -t .
 - 실제 키움 주문 수명주기(모의·실전): 미검증. 가짜 서버 시험으로 대체하지 않았다.
 - systemd 유닛 설치·`Restart=`·`WatchdogSec`·`OnFailure` 의 시스템 매니저 동작: 미검증 (설치 안 함).
 - Windows (`msvcrt` 락 경로 포함): 실행하지 않음.
+
+## item 75 — 배포 준비 자료 교차 검증 (2026-12-13, 2/2단계)
+
+기준 커밋 `6a1ef2b40508cab04792310d0531da126263f355`, 작성 커밋 `70a6f4f`. 바꾼 파일: `v29live/DEPLOY.md`, `v29live/VERIFY.md`(이 절).
+코드·설정 템플릿·유닛 파일은 바꾸지 않았다 (`git diff --stat 6a1ef2b -- . ':(exclude)*.md'` 출력 없음).
+서버 설치·서비스 시작·실전/모의 주문·실전 API 조회·실제 DB 복사·비밀값/계좌번호 열람 및 기록은 하지 않았다.
+
+### 교차 검증 및 `DEPLOY.md` 보완 내역
+
+1. **코드·설정 템플릿 대조**: `v29live/config.example.json`, `config.py`, `legacy_check.py`, `runner.py`, `broker.py`, `watchdog.py`, `alerts.py`, `telegram_bot.py`, `lock.py`, `__main__.py`, `v29live/systemd/*`, `REPORT.md`, `DEPLOY_CHECKLIST.md` 와 대조해 명령·CLI 옵션·경로·기본값·검증 규칙 일치 확인.
+2. **문서 보완**:
+   - `risk.alert_retry_interval_s` 는 0 허용(음수만 거부), `alert_failure_escalate_count` 는 1 미만 거부로 `config.py` 와 일치시킴.
+   - `symbols[*]` 템플릿 항목에 `name`, `enabled true` 및 코드 6자리·중복 거부·`core_ratio` 기본값 0.19·`market` 검증 명시.
+   - `3.3` 백업 전 경로 확인을 `config.load` 기반 한 줄 명령(`WorkingDirectory` 기준 상대 경로·`DEFAULTS` 포함)으로 보강.
+   - `4절` 감시견의 짧은 락 점검(`watchdog.py` `_default_lock_held`)과 `copy --lock`·`--clear-halt`·매매 서비스 시작(`RestartPreventExitStatus=2 3`) 간 락 경합 조건 및 대응 추가.
+   - `6.1` 롤백 시 백업·`report` 점검을 `git checkout` 전에 실행하도록 순서 명시, 감시견 유닛 재시작 포함.
+   - `6.2` `--clear-halt` 는 `log_path`·`lock_path`·DB 를 열므로 `sudo -u <서비스 사용자>` 로 실행하도록 명시.
+   - `2.1`·`5절` 의 체크리스트 절 번호 오기(`6절` → `7절` / `7절 R7·R8`) 수정, `7절 R3` 에 `fallback_receipt.json` 소유권 문제 방지를 위해 `sudo -u <서비스 사용자>` 실행 명시.
+   - `7절 R12`(`ProtectSystem=full` 아래 텔레그램 설정 변경 불가 → `FILE_ERROR`), `8절` 미검증 항목, `9절` Muse에게 묻는 질문 2건 정리.
+
+### 직접 실행한 검증 (GCP 환경, Python 3.10.12, 임시 폴더·가짜 설정/DB)
+
+- `sha256sum v29live/*.py v29live/config.example.json v29live/systemd/*` → `DEPLOY.md` 1.2 표 22개 파일 해시와 전부 일치 (`engine_v29.py` = `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`).
+- CLI 스모크 (`python3.10 -X utf8`): `v29live`, `v29live.legacy_check copy|report`, `v29live.watchdog` `--help` 종료 0, 루트 밖 실행 실패 확인, `config.example.json` `--check` 종료 0 (WARNING 4줄), 변형 가짜 설정(`real` 확인문구/계좌 누락·빈 웹훅·우회 켜짐·`alert_retry_interval_s` 0/-1·`alert_failure_escalate_count` 0·경로 중복·`sole_candidate`) 종료 코드 및 `config.load` 한 줄 명령 확인, 임시 DB 로 `legacy_check copy --lock` / `report` / `--clear-halt` (락 없음 2, 플래그 없음 2, 락 보유 중 2/3, 정상 복사 0, 중복 dst 2, HALT report 1, 해제 0) 확인 (`ALL_SMOKE_CHECKS_PASSED`).
+- 락 경합 재현: 임시 폴더에서 `Watchdog._default_lock_held` 반복 호출 중 `SingleInstance` 획득 1초간 1,036회 중 `AlreadyRunning` 231회 관측.
+- R12 `unshare -rm` 읽기 전용 bind mount 모의 실행: 가짜 설정 폴더를 읽기 전용 마운트 후 `Runner.request`·`add_symbol` 호출 → 둘 다 `[Errno 30] Read-only file system`, `settings_log` 에 `FILE_ERROR` 2행, 설정 파일 바이트·메모리 시드(`1000000.0`) 불변, `.cfg-*` 임시 파일 없음 (`R12_UNSHARE_VERIFIED`).
+- 전체 가짜 키움 단위·통합 시험:
+
+```bash
+python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v
+# Ran 312 tests in 433.831s
+# OK (skipped=1)
+```
+- 실행 312, 통과 311, 건너뜀 1 (`test_engine_repro.RealDataRepro.test_475050_fills_byte_identical`, `V29_REPRO_CSV` 미설정), 실패 0, 오류 0. 실전·모의 주문 0건.
+
+### 미검증 (이번에도)
+
+- 외부 알림(텔레그램·대체 웹훅·dead-man ping)의 사람 수신: 미검증.
+- 실제 키움 주문 수명주기(모의·실전): 미검증. 가짜 서버 시험으로 대체하지 않음.
+- 실제 systemd 유닛 설치·`Restart=`·`WatchdogSec`·`OnFailure` 의 시스템 매니저 동작: 미검증 (설치 안 함).
+- Windows(`msvcrt` 락 경로), 이전 코드가 새 열이 붙은 DB 를 여는지(롤백 호환), `ProtectSystem=full` 실제 유닛 내 동작: 미검증.
