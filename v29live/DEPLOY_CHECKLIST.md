@@ -53,7 +53,9 @@
 기록)을 놓친다. 그래서:
 
 - `-wal` 을 **지우지 않는다**. 원본 `.db`·`-wal`·`-shm` 을 옮기거나 이름을 바꾸지 않는다. 손으로 `cp` 하지 않는다.
-- `copy` 가 하는 일: (1) `--lock` 이 잡혀 있으면(매매 프로세스 실행 중) 거부, (2) 원본 `.db` 와 `-wal` 을 sqlite 로 열지 않고
+- `copy` 가 하는 일: (1) `--lock` 이 잡혀 있으면(매매 프로세스 실행 중) 거부. `--lock` 경로에 파일이 없거나(오타)·폴더이거나·열 수
+  없으면 실행 여부를 확인할 수 없으므로 거부한다(item 73 교차 검증. 매매 프로세스는 락 파일을 종료 뒤에도 남긴다). 설정의
+  `lock_path` 를 그대로 쓴다. `--lock` 을 빼면 락 확인 없이 복사 전후 해시만 본다(절차에서는 빼지 않는다), (2) 원본 `.db` 와 `-wal` 을 sqlite 로 열지 않고
   바이트 그대로 사본 폴더 안의 임시 폴더로 복사(`-shm` 은 복사하지 않음), (3) 복사 전후 원본·`-wal` 해시가 다르면(누가 쓰는
   중) 거부하고 만든 것을 지움, (4) 임시 복사본을 sqlite 로 열어 WAL 을 반영(체크포인트 안 된 행 포함)·`quick_check`, (5) 백업 API
   로 `--dst` 에 rollback 저널 모드 사본(옆에 `-wal` 없음)을 만들고 임시 폴더를 지움. 원본 옆에는 아무 파일도 생기지 않는다.
@@ -88,7 +90,8 @@ HALT 한다. 감시견 `CANCEL_UNCONFIRMED` 경보도 나가지 않는다(`cance
    - 2 = 거부/열 수 없음 (사본 옆에 `-wal`/`-shm` 이 있는 등).
    - 3 = **판단 불가**: 필수 스키마 누락(`kv` 표, `orders` 의 `id·code·side·qty·price·state·ord_no·created_at·filled_qty·
      settled_at·applied_at` 열), 알 수 없는 주문 상태(`SENDING·ACCEPTED·UNKNOWN·CANCELING·HALT·DONE·BLOCKED·REJECTED` 밖,
-     `NULL` 포함), `kv` 손상. 이 경우 그 판정을 건너뛰고 0 을 내지 않는다. 새 코드로 시작하지 않고 계좌 전체를 대조한다.
+     `NULL` 포함), `cancel_pending` 이 0·1 이 아닌 행(`NULL`·문자열·2·-1, 분류 `CANCEL_PENDING_UNKNOWN`), `kv` 손상, 그 밖에
+     판정 중 예상 못 한 오류. 이 경우 그 판정을 건너뛰고 0 을 내지 않는다. 새 코드로 시작하지 않고 계좌 전체를 대조한다.
    분류: `LEGACY_NO_COLUMN`(열 없는 이전 DB 의 CANCELING), `CANCELING_PENDING_0`(열은 있고 0: 결과 기록됨 또는
    이전 버전에서 넘어온 행, DB 만으로 구분 불가), `CANCEL_UNCONFIRMED`(1: 결과 미기록), `OPEN`(그 밖의 미정리 주문).
    미반영 체결(`DONE` 인데 `applied_at` 없음)·HALT·엔진 연결(`link:<종목>`)도 같이 나온다.

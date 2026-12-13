@@ -9,7 +9,8 @@ item 71 이전 버전에서 이미 CANCELING 이던 행은 새 코드가 처음 
           원본 `.db` 와 (있으면) `-wal` 을 sqlite 로 열지 않고 바이트 그대로 임시 폴더에 복사한 뒤, 그 복사본을 sqlite 로
           열어 WAL 을 반영(체크포인트되지 않은 최신 행 포함)하고 백업 API 로 사본을 만든다. 원본 옆의 `-wal`/`-shm` 은
           지우거나 고치지 않는다 (`-shm` 은 복사하지 않음: sqlite 가 WAL 에서 다시 만든다). 복사 전후 원본·WAL 해시가
-          다르면(누가 쓰는 중) 거부한다. --lock 을 주면 매매 프로세스 락이 잡혀 있을 때 거부한다.
+          다르면(누가 쓰는 중) 거부한다. --lock 을 주면 매매 프로세스 락이 잡혀 있을 때 거부하고, 그 락 파일이
+          없거나(경로 오타)·열 수 없어도 거부한다.
           WAL 을 떼고 원본을 immutable 로 열면 체크포인트되지 않은 변경을 놓치므로 그렇게 하지 않는다.
 - report: 작업 사본을 immutable 읽기 전용으로 열어 미정리 주문·HALT·미반영 체결·엔진 연결 불일치·스키마 누락·
           알 수 없는 주문 상태를 보여 준다. `-wal`/`-shm` 이 옆에 있으면(=원본이거나 copy 로 만들지 않은 사본) 거부한다.
@@ -22,7 +23,8 @@ item 71 이전 버전에서 이미 CANCELING 이던 행은 새 코드가 처음 
       **안전 점검 완료가 아니다**: 계좌(미체결·체결·잔고) 대조, 매매·감시견 프로세스 상태, 설정은 보지 않는다.
   1 = 사람이 계좌와 대조할 것이 있음 (미정리 주문·미반영 체결·HALT·엔진 연결 불일치).
   2 = 열 수 없음/거부.
-  3 = 판단 불가: 필수 스키마(표·열) 누락 또는 알 수 없는 주문 상태. 0 으로 통과시키지 않는다. 계좌 대조 필수.
+  3 = 판단 불가: 필수 스키마(표·열) 누락, 알 수 없는 주문 상태, 0·1 이 아닌 cancel_pending, kv 손상, 예상 못 한 오류.
+      0 으로 통과시키지 않는다. 계좌 대조 필수.
 """
 import argparse
 import hashlib
@@ -47,6 +49,7 @@ CLASS_LEGACY = "LEGACY_NO_COLUMN"          # cancel_pending 열이 없는 이전
 CLASS_ZERO = "CANCELING_PENDING_0"          # 열은 있고 0: 취소 결과 기록됨 또는 이전 버전에서 넘어온 행 (구분 불가)
 CLASS_UNCONFIRMED = "CANCEL_UNCONFIRMED"    # 1: 취소 의도 뒤 결과 미기록 (전송 전 종료·응답 불명·기록 실패)
 CLASS_OPEN = "OPEN"                         # CANCELING 이 아닌 미정리 주문
+CLASS_PENDING_UNKNOWN = "CANCEL_PENDING_UNKNOWN"  # 열은 있는데 값이 0·1 이 아님 (판단 불가, 종료 코드 3)
 
 # 엔진 연결·HALT 불일치 종류 (종료 코드 1)
 LINK_MISSING_ORDER = "LINK_MISSING_ORDER"      # link:<종목> 이 없는 주문을 가리킴
@@ -87,6 +90,22 @@ def _lock_held(lock_path):
     return _default_lock_held(os.path.abspath(lock_path))
 
 
+def _check_lock_path(lock_path):
+    """item 73 교차 검증: --lock 경로가 실제 락 파일인지 확인한다. 없는 경로(오타)·폴더·열 수 없는 파일이면 '락 없음'(=정지)으로
+    보지 않고 거부한다. 매매 프로세스는 시작 때 락 파일을 만들고 종료 뒤에도 지우지 않으므로(lock.py), 한 번이라도 실행된
+    서비스의 락 경로라면 파일이 있다."""
+    p = os.path.abspath(lock_path)
+    if not os.path.exists(p):
+        raise RefuseError("--lock 락 파일이 없음 (경로 오타일 수 있음, 실행 중 여부를 확인할 수 없어 거부): %s" % p)
+    if not os.path.isfile(p):
+        raise RefuseError("--lock 경로가 보통 파일이 아님: %s" % p)
+    try:
+        fd = os.open(p, os.O_RDWR)
+    except OSError as e:
+        raise RefuseError("--lock 락 파일을 열 수 없음 (실행 중 여부를 확인할 수 없어 거부): %s: %s" % (p, e))
+    os.close(fd)
+
+
 def make_copy(src, dst, lock_path=None):
     """서비스 정지 상태의 원본(.db + 있으면 -wal)에서 WAL 을 반영한 일관된 작업 사본을 만든다. -> 결과 dict.
 
@@ -105,8 +124,10 @@ def make_copy(src, dst, lock_path=None):
     dst_dir = os.path.dirname(dst) or "."
     if not os.path.isdir(dst_dir):
         raise RefuseError("사본 폴더 없음: %s" % dst_dir)
-    if lock_path and _lock_held(lock_path):
-        raise RefuseError("매매 프로세스 락이 잡혀 있음 (실행 중): 서비스를 멈춘 뒤 다시 하세요: %s" % lock_path)
+    if lock_path:
+        _check_lock_path(lock_path)
+        if _lock_held(lock_path):
+            raise RefuseError("매매 프로세스 락이 잡혀 있음 (실행 중): 서비스를 멈춘 뒤 다시 하세요: %s" % lock_path)
     if os.path.exists(src + "-journal"):
         raise RefuseError("%s-journal 이 있음: 롤백 저널 모드의 미완료 트랜잭션. 사람이 확인하세요" % os.path.basename(src))
 
@@ -187,6 +208,10 @@ def _as_oid(v):
     return None, False
 
 
+def _pending_known(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v in (0, 1)
+
+
 def report(db):
     con = _open_copy(db)
     con.row_factory = sqlite3.Row
@@ -205,6 +230,10 @@ def report(db):
         by_id = {r["id"]: r for r in all_rows if r.get("id") is not None}
         unknown_states = [{"id": r["id"], "code": r["code"], "state": r["state"]}
                           for r in all_rows if r["state"] not in KNOWN_STATES]
+        # item 73 교차 검증: cancel_pending 은 0·1 만 안다. 그 밖(NULL·2·-1·문자열)은 분류하지 않고 판단 불가로 둔다.
+        unknown_pending = ([{"id": r["id"], "code": r["code"], "state": r["state"],
+                             "cancel_pending": r["cancel_pending"]}
+                            for r in all_rows if not _pending_known(r["cancel_pending"])] if has_pending else [])
         rows = []
         for d in all_rows:
             if d["state"] not in OPEN_STATES:
@@ -213,7 +242,9 @@ def report(db):
             if d["state"] == "CANCELING":
                 if not has_pending:
                     d["class"] = CLASS_LEGACY
-                elif int(d["cancel_pending"] or 0) == 1:
+                elif not _pending_known(d["cancel_pending"]):
+                    d["class"] = CLASS_PENDING_UNKNOWN
+                elif d["cancel_pending"] == 1:
                     d["class"] = CLASS_UNCONFIRMED
                 else:
                     d["class"] = CLASS_ZERO
@@ -263,7 +294,7 @@ def report(db):
         if r["state"] == "HALT" and r["code"] not in halts:
             mismatches.append({"kind": HALT_ORDER_NO_KV, "code": r["code"],
                                "detail": "주문 #%s 상태 HALT 인데 kv halts 에 종목 없음" % r["id"]})
-    undecidable = bool(schema_missing or unknown_states or malformed)
+    undecidable = bool(schema_missing or unknown_states or malformed or unknown_pending)
     needs_reconcile = bool(rows or unapplied or halts or mismatches)
     if undecidable:
         exit_code = EXIT_UNDECIDABLE
@@ -277,6 +308,7 @@ def report(db):
         "schema_missing": schema_missing,
         "malformed": malformed,
         "unknown_states": unknown_states,
+        "unknown_cancel_pending": unknown_pending,
         "open_orders": rows,
         "unapplied_done": unapplied,
         "halts": halts,
@@ -294,7 +326,8 @@ EXIT_MEANING = {
              "안전 점검 완료 아님 (계좌 대조·프로세스·감시견·설정은 보지 않음)",
     EXIT_RECONCILE: "사람이 계좌와 대조할 것이 있음",
     EXIT_REFUSE: "열 수 없음/거부",
-    EXIT_UNDECIDABLE: "판단 불가 (필수 스키마 누락·알 수 없는 주문 상태·kv 손상): 계좌 대조 필수, 0 으로 보지 않음",
+    EXIT_UNDECIDABLE: "판단 불가 (필수 스키마 누락·알 수 없는 주문 상태·알 수 없는 cancel_pending 값·kv 손상·예상 못 한 "
+                      "오류): 계좌 대조 필수, 0 으로 보지 않음",
 }
 
 GUIDE = {
@@ -302,6 +335,7 @@ GUIDE = {
     CLASS_ZERO: "취소 결과 기록됨 또는 이전 버전에서 넘어온 행 (DB 만으로 구분 불가) -> 계좌 대조",
     CLASS_UNCONFIRMED: "취소 의도 뒤 결과 미기록 -> 새 코드는 미체결이면 첫 감시에서 HALT. 계좌 대조",
     CLASS_OPEN: "미정리 주문 -> 계좌 대조",
+    CLASS_PENDING_UNKNOWN: "cancel_pending 값이 0·1 이 아님 (판단 불가) -> 계좌 대조 필수",
 }
 
 
@@ -313,6 +347,9 @@ def format_text(rep):
         out.append("kv 손상 (판단 불가): %s" % m)
     for u in rep["unknown_states"]:
         out.append("알 수 없는 주문 상태 (판단 불가): #%s %s state=%r" % (u["id"], u["code"], u["state"]))
+    for u in rep.get("unknown_cancel_pending") or []:
+        out.append("알 수 없는 cancel_pending 값 (판단 불가): #%s %s state=%s cancel_pending=%r" % (
+            u["id"], u["code"], u["state"], u["cancel_pending"]))
     if not rep["open_orders"]:
         out.append("미정리 주문 없음")
     for r in rep["open_orders"]:
@@ -355,7 +392,15 @@ def main(argv=None):
     except (RefuseError, sqlite3.Error, OSError) as e:
         print("거부/오류: %s" % e, file=sys.stderr)
         return EXIT_REFUSE
-    print(json.dumps(rep, ensure_ascii=False, indent=2) if a.json else format_text(rep))
+    except Exception as e:      # item 73 교차 검증: 예상 못 한 값으로 판정이 끝나지 못하면 0·1 이 아니라 판단 불가
+        print("판단 불가 (예상 못 한 오류 %s: %s): 계좌 대조 필수" % (type(e).__name__, e), file=sys.stderr)
+        return EXIT_UNDECIDABLE
+    try:
+        text = json.dumps(rep, ensure_ascii=False, indent=2, default=repr) if a.json else format_text(rep)
+    except Exception as e:
+        print("판단 불가 (출력 중 오류 %s: %s): 계좌 대조 필수" % (type(e).__name__, e), file=sys.stderr)
+        return EXIT_UNDECIDABLE
+    print(text)
     return rep["exit_code"]
 
 

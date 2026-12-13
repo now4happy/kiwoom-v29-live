@@ -1,5 +1,6 @@
 """상태 DB(sqlite). 엔진 상태, 주문 기록장, 이벤트, 설정 변경 기록, 텔레그램 대기 입력, 알림 아웃박스."""
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -75,6 +76,10 @@ class DbHealth:
             # 없는 경우(장외·idle)를 30초 뒤 DB_UNAVAILABLE 로 오탐하지 않게.
             "write_last_fail_at": None, "read_last_fail_at": None, "probe_last_fail_at": None,
             "last_probe_ok_at": None, "last_read_ok_at": None,
+            # item 73 교차 검증: 읽기 실패가 난 표 {표: 처음 실패 시각}. 한 표(예: orders)만 손상되고 다른 표(kv)는 읽히는
+            # 경우, 다른 표의 읽기 성공이 그 표의 실패 기록을 지우지 않게 한다. 표를 알 수 없는 읽기(pragma 등)의 실패는
+            # '*' 로 두고, 어떤 읽기든 성공하면 지운다(이전 동작).
+            "read_fail_tables": {},
         }
 
     def _now(self):
@@ -83,7 +88,7 @@ class DbHealth:
         except Exception:
             return time.time()
 
-    def record(self, kind, error=None):
+    def record(self, kind, error=None, tables=None):
         """kind: 'write' / 'read' / 'probe'. error 가 None 이면 성공.
 
         'probe' 는 Store.probe_write 의 쓰기 잠금 확인이다. 그 성공은 probe 실패만 지운다: 잠금은 잡히지만 실제 쓰기가
@@ -104,11 +109,22 @@ class DbHealth:
                     s["probe_fail_count"] = 0
                     s["last_probe_ok_at"] = now
                 else:
-                    s["read_fail_since"] = None
-                    s["read_fail_count"] = 0
+                    failing = s["read_fail_tables"]
+                    failing.pop("*", None)
+                    for t in tables or ():
+                        failing.pop(t, None)
+                    if failing:
+                        # 다른 표의 읽기 실패가 남아 있다: 그 표를 다시 읽어 성공할 때까지 실패로 둔다.
+                        s["read_fail_since"] = min(failing.values())
+                    else:
+                        s["read_fail_since"] = None
+                        s["read_fail_count"] = 0
                     s["last_read_ok_at"] = now
                 return
             key = kind if kind in ("write", "probe") else "read"
+            if key == "read":
+                for t in (tables or ("*",)):
+                    s["read_fail_tables"].setdefault(t, now)
             if s[key + "_fail_since"] is None:
                 s[key + "_fail_since"] = now
             s[key + "_fail_count"] += 1
@@ -118,7 +134,9 @@ class DbHealth:
 
     def snapshot(self):
         with self._lock:
-            return dict(self._s)
+            d = dict(self._s)
+            d["read_fail_tables"] = dict(self._s["read_fail_tables"])
+            return d
 
 
 def _verb(sql):
@@ -132,6 +150,14 @@ def _verb(sql):
     return None     # rollback·savepoint·release: 성공해도 회복으로 보지 않는다
 
 
+_TABLE_RE = re.compile(r"\b(?:from|join)\s+([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
+
+
+def _read_tables(sql):
+    """읽기 SQL 이 읽는 표 이름 (from/join 뒤). 없으면 () -> 표를 모르는 읽기."""
+    return tuple(sorted({m.lower() for m in _TABLE_RE.findall(sql)}))
+
+
 class _TrackedConnection:
     """sqlite3.Connection 대리 객체: execute/executescript 의 성공·실패를 DbHealth 에 남긴다. 나머지는 그대로 넘긴다."""
 
@@ -141,13 +167,14 @@ class _TrackedConnection:
 
     def execute(self, sql, *args):
         kind = _verb(sql)
+        tables = _read_tables(sql) if kind == "read" else None
         try:
             cur = self._con.execute(sql, *args)
         except sqlite3.Error as e:
-            self._health.record(kind or "write", e)
+            self._health.record(kind or "write", e, tables=tables)
             raise
         if kind is not None:
-            self._health.record(kind)
+            self._health.record(kind, tables=tables)
         return cur
 
     def executescript(self, script):
