@@ -825,6 +825,80 @@ systemd 유닛 설치·서버 적용·실전 설정/DB 접근 없음.
   `DB_UNAVAILABLE` 이 나가지 않는다.
 - 이전 버전 CANCELING 행은 여전히 즉시 경보 대상이 아니다(설계상, C5 절차로 사람이 대조).
 
+## DB 장애 대조 시험 보강 (2026-12-13, item 72 — 2/3단계)
+
+기준: 구현 커밋 `4177a28`(+ 기록 `dfdb8fd`). 보강 커밋 `cef946c`. 교차 검증(3단계)은 다른 워커가 한다.
+실전·모의 주문 0건, 실제 키움·텔레그램·외부 네트워크 0건(가짜 키움·임시 SQLite·메모리 전송만). systemd 설치·서버 적용·
+실전 설정/DB 접근·부하 시험 없음.
+
+### item 71 `t_halt < 12.0` 실패 원인 (확인함)
+- SQLite 기본 busy 처리기는 실제 경과 시간이 아니라 자기가 요청한 sleep 합계로 busy timeout 을 센다. 대기 프로세스가
+  CPU 를 못 받아 sleep 이 늦게 깨면 10초 busy timeout 이 벽시계로 더 길어진다.
+- 독립 실험(임시 DB, SQLite 3.37.2): 잠금 13초 + busy 10초 → 10.02초에 `locked`. 대기 프로세스를 4초 SIGSTOP 하면 → 13.00초에
+  **쓰기 성공**(잠금이 먼저 풀림). 잠금 20초 + 4초 정지 → 13.97초에 `locked`.
+- 그래서 병렬 실행에서 13초 고정 잠금이 먼저 풀리고 취소 결과 기록이 늦게 성공했다(13.07초). 시험이 보려던 '기록 실패'가
+  일어나지 않은 것이다(제품 결함 아님, 시험 시나리오가 부하에 따라 바뀜).
+- 재현: 시험 프로세스를 처음 20초 동안 2초마다 1초씩 SIGSTOP/SIGCONT(부하 없음, 시험 프로세스만 정지).
+  `dfdb8fd` 의 시험 → `AssertionError: 13.099... not less than 12.0` FAIL. `cef946c` 의 시험 → OK(잠금 유지 중 HALT, 17.4초).
+  같은 방법으로 1단계 시험 `test_accepted_past_cancel_time_defers_cancel_under_lock_then_cancels_once_prod_timeout`(11초 고정 잠금)도
+  `dfdb8fd` 에서 `1 != 0 : cancel sent without a recorded cancel intent` FAIL(취소 의도 기록이 늦게 성공해 정상 취소된 것),
+  `cef946c` 에서 OK.
+- 고친 것: `HeldDbLocker`(시험이 풀 때까지 잠금 유지, 안전 상한 60초). item 71 시험은 벽시계 한도 대신 'HALT 가 잠금 유지 중에
+  났고 취소 결과 기록이 실제로 실패(DbHealth write_fail_count ≥ 1)'를 단정한다. HALT 를 본 직후 잠금을 풀어 나머지 기록은
+  이전과 같이 해제 뒤에 이뤄진다. 1단계 시험 중 잠금 실패가 전제인 4건(감시 시작 13초·취소 시각 11초·쓰기 실패 14초·재시작 14초)도
+  `HeldDbLocker` 로 바꿨다. 감시 시작 시험은 같은 방식(잠금 유지 중 HALT·감시 시작 기록 실패)을 추가로 단정한다.
+
+### 구현 한계 2건 수정 (`cef946c`)
+1. 쓰기 잠금 중 재시작 실패: `Runner.start()` 가 `sqlite3.Error` 로 끝나면 다시 던지기 전에 heartbeat 에 `phase=start_failed`,
+   `start_error`, DbHealth 를 남긴다. 감시견은 프로세스가 없고 마지막 heartbeat 가 `start_failed` 이면 바로 `DB_UNAVAILABLE`
+   ("시작 중 DB 오류로 종료")을 낸다. 재시도마다 실패 지속은 busy timeout 정도라 30초 기준으로는 나가지 않기 때문이다.
+   새 프로세스가 락을 잡으면 이전 기록은 쓰지 않는다.
+2. 쓰기를 시도하지 않는 동안의 긴 쓰기 잠금: heartbeat 주기(`heartbeat_once`)마다 `Store.probe_write()` 가 `BEGIN IMMEDIATE`→
+   `ROLLBACK`(데이터 변경 없음)을 busy timeout 0.2초로 해 보고 10초로 되돌린다. Store 잠금을 0.5초 안에 못 잡거나 트랜잭션 중이면
+   건너뛴다. 결과는 DbHealth 의 별도 종류 `probe` 로 남고 감시견은 같은 30초 기준을 쓴다. 확인 성공은 `probe` 실패만 지운다
+   (잠금은 잡히지만 실제 쓰기가 디스크·I/O 로 실패하는 경우를 가리지 않게). 실제 쓰기 성공은 둘 다 지운다.
+   `DEPLOY_CHECKLIST.md` E5 에 반영.
+
+### 새 시험 `tests/test_item72_hardening.py` (13건)
+| 묶음 | 확인 |
+|---|---|
+| 재시작 실패 | 취소 미확정 주문이 있는 DB 를 다른 프로세스가 잠근 채 재시작 → `OperationalError`, heartbeat `start_failed`·`write_fail_since`, 감시견 읽기는 됨(WAL)인데 `DB_UNAVAILABLE`("시작 중 DB 오류") 대체 웹훅 전달 + `PROCESS_DOWN`·`CANCEL_UNCONFIRMED`. 신규 주문 0·재취소 0. 해제 뒤 재시작 → 첫 감시 HALT, `DB_UNAVAILABLE` 해소, `CANCEL_UNCONFIRMED` 유지·`RECOVERED`/`CLEARED` 0, 차단 유지. 새 프로세스가 락을 잡으면 이전 `start_failed` 로 경보하지 않음 |
+| 쓰기 없는 동안의 잠금 | 미정리 주문 0, 실제 쓰기 0인 상태에서 잠금 33초 → probe 로 `DB_UNAVAILABLE`("쓰기 잠금 확인"), heartbeat 5주기가 8초 안. 해제 뒤 `RECOVERED:DB_UNAVAILABLE`. 22초 잠금 → 경보·복구 알림 0 |
+| probe 성질 | 확인 성공이 실제 쓰기 실패를 지우지 않음(DbHealth·실제 Store), 실제 쓰기 성공은 둘 다 지움. 성공·실패 뒤 `busy_timeout`=10000, 열린 트랜잭션 없음, 실패는 2초 안·`write_fail_count` 0. Store 잠금을 다른 스레드가 쥐면 건너뜀(heartbeat 3초 안, `store_busy`) |
+| 일시 실패 오탐 | 쓰기 실패 1회 뒤 29초까지 보고하고 성공 → 경보·복구 알림 0 |
+| 잘못된 RECOVERED | 손상 DB(33초) 동안 `CANCEL_UNCONFIRMED` 유지, 원본 복원 뒤 `CANCEL_UNCONFIRMED` 다시 관측·`RECOVERED`/`CLEARED` 0, `RECOVERED:DB_UNAVAILABLE` 은 나감. 권한 000 상태에서 새 pid 재가동 → `PROCESS_RESTARTED` 에 '경보 해제' 없음, 경보 유지(root 면 건너뜀). 매매 프로세스 보고 `DB_UNAVAILABLE` 뒤 heartbeat 정지(멈춤)·프로세스 중단 → 경보 유지, `RECOVERED`/`CLEARED:DB_UNAVAILABLE` 0 |
+| 중복·늦은 주문 | 첫 봉 주문 기록이 잠금으로 실패 → 잠금 유지 중 HALT, 주문 0, 이후 3봉 주문 0·취소 0. SENDING 기록 뒤 전송 기록(`submitted_at`) 직전 잠금 → 잠금 유지 중 HALT, 주문 0, 이후 4봉 동안 늦은 전송 0 |
+
+바뀐 기존 시험: `test_item71_cancel_record`(`HeldDbLocker` 추가, 위 시험 1건의 단정 교체), `test_item72_db_outage`(잠금 4건 교체,
+감시 시작 시험 단정 추가). 그 밖의 시험은 그대로.
+
+### 결함 주입 (`cef946c` 위에서 한 번에 하나씩 바꾸고 해당 시험만 실행, 매번 `git checkout` 으로 되돌림, 끝에 작업 트리 깨끗함)
+| 주입 | 결과 |
+|---|---|
+| F1 시작 실패 때 heartbeat 를 쓰지 않음 | 재시작 실패 시험 FAIL |
+| F2 감시견이 `start_failed` heartbeat 무시 | 재시작 실패 묶음 2건 FAIL |
+| F2b 실행 중에도 `start_failed` heartbeat 사용 | '새 프로세스가 락을 잡으면' 시험 FAIL |
+| F3 heartbeat 주기에서 probe 제거 | 쓰기 없는 동안의 잠금 시험 FAIL |
+| F4 probe busy timeout 을 줄이지 않음 | probe busy timeout 시험 FAIL |
+| F5 probe 성공이 쓰기 실패도 지움 | probe 가림 시험 FAIL |
+| F6 probe 뒤 busy timeout 을 되돌리지 않음 | probe busy timeout 시험 FAIL |
+| F7 DB 읽기 불가여도 경보 해제(`_clear_decision` keep 제거) | 잘못된 RECOVERED 2건 FAIL |
+| F7b 재가동 알림의 '경보 해제' 목록 비우기 제거 | 재시작 중 읽기 불가 시험 FAIL |
+| F8 `db_unavailable_alert_s` 0 | 일시 실패 시험·22초 잠금 시험 FAIL |
+| F9 `DB_UNAVAILABLE` 은 사라지면 항상 recover | 보고 끊김 시험 FAIL |
+| F10 전송 기록(`mark_submitting`) 실패해도 전송 | 전송 직전 잠금 시험 FAIL |
+| F11 취소 응답 불명 메모리 기록을 잃음(item 71 결함) | 바꾼 item 71 시험 FAIL |
+| F12 감시 시작 기록만 부수 기록에서 빼기 | 감시 시작 시험 **통과**(바깥 `settle()` 의 DB 오류 처리가 같은 HALT 를 냄: 동작은 안전) |
+| F12b F12 + `settle()` 의 DB 오류 처리 제거(3096dc7 동작) | `TestWatchStartWriteFailure` 4건 ERROR |
+
+### 남은 한계 (이 단계)
+- 감시견 읽기 잠금 시험은 1단계와 같이 매매 프로세스 연결을 닫고 했다(WAL 에서 `locking_mode=EXCLUSIVE` 제약).
+- probe 는 heartbeat 스레드가 Store 잠금을 0.5초 안에 잡을 때만 돈다. 다른 스레드가 busy timeout 을 기다리며 Store 잠금을 계속
+  쥐는 동안에는 probe 대신 그 스레드의 실제 쓰기 실패(`write`)가 신호다.
+- `start_failed` 는 `sqlite3.Error` 만 다룬다. `Runner.__init__`(Store 열기) 단계의 손상·권한 오류는 heartbeat 를 쓰기 전이라
+  감시견 자신의 읽기 오류(바로 경보)로만 드러난다.
+- 시간 측정 출력은 참고값이다. 부하에서 busy 대기가 길어지는 것은 위 재현대로 SQLite 동작이며 시험 단정에서 뺐다.
+
 ## item 72 — 전체 실행 기록
 
 이 절의 값만 해당 커밋의 전체 실행 결과다. 위 절들의 건수는 그 절의 커밋 기준이다.
@@ -845,6 +919,19 @@ python3 -X utf8 -m unittest discover -s v29live/tests -t .
   장애로 본 탓). '한 번 읽었던 DB 가 없어짐'만 장애로 보게 고친 뒤 위 실행에서 통과. 또 다른 시험 실행과 겹쳐 돌린 기준 실행에서
   item 71 의 시간 단정(`t_halt < 12.0`, 실측 13.07)이 1회 실패했고, 단독·위 실행에서는 10.1초로 통과했다(부하 의존 시간 단정).
 
-### 미실행 (이 단계)
-- 2단계 시험 보강·3단계 교차 검증 뒤의 최종 커밋 전체 실행: **미실행** (다음 워커가 이 절에 커밋별로 추가).
+### 시험 보강 커밋 `cef946c` (2/3단계, GCP 서버, Python 3.10.12, 작업 트리 깨끗함 `git status --porcelain` 0줄, 다른 시험 실행과 겹치지 않게 단독)
+
+```bash
+time python3 -X utf8 -m unittest discover -s v29live/tests -t .
+# Ran 220 tests in 365.099s
+# OK (skipped=1)
+# real 6m5.369s
+```
+- 건너뛴 1건: `test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` (`V29_REPRO_CSV` 미설정, `-v` 재실행으로 확인).
+- 실패 0, 오류 0. `4177a28` 의 207건 + 새 13건 = 220건.
+- 같은 실행의 측정 출력: `[item71] lock held until released, busy timeout 10s: cancel->HALT(memory block) 10.1s, watch cycle 10.1s`,
+  `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.1s, HALT in memory`.
+
+### 미실행 (이 단계까지)
+- 3단계 교차 검증 뒤의 최종 커밋 전체 실행: **미실행** (다음 워커가 이 절에 커밋별로 추가).
 - Windows 실행, 실제 systemd 아래 DB 잠금 시험, 운영 크기 DB, 실제 외부 채널 사람 수신 확인, 실제 키움 주문 수명주기: **미검증**.
