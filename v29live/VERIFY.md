@@ -769,3 +769,82 @@ results.json·summary.md·received.jsonl)는 남겼고 저장소에는 넣지 �
 - **운영 시간값**: WatchdogSec=6·RestartSec=2·dead-man 5초로 줄여 쟀다. 운영값(60·10·외부 서비스 수 분)은 미측정.
 - 서버 전원 차단·재부팅(dead-man 의 본래 대상)은 금지라 감시견 stop 으로 흉내 냈다.
 - 실제 키움 주문 수명주기: 모의 자격증명이 없어 미검증.
+
+## DB 장애 외부 경보·감시 시작 잠금·이전 버전 CANCELING 행 (2026-12-13, item 72 — 1/3단계 구현)
+
+기준 커밋 `3096dc7`, 구현 커밋 `4177a28`. 시험 보강(2단계)·교차 검증(3단계)은 다른 워커가 한다.
+실전·모의 주문 0건, 실제 키움·텔레그램·외부 네트워크 0건(가짜 키움·임시 SQLite·메모리 전송만).
+systemd 유닛 설치·서버 적용·실전 설정/DB 접근 없음.
+
+### 3096dc7 에서 재현한 결함 (기준 트리 사본에서 실행)
+- 감시 시작 기록(`last_watch_at`) 실패: `Broker.settle()` 이 `sqlite3.OperationalError: database is locked` 를 밖으로 던짐
+  → 그 감시 주기에서 HALT·알림 없음 (item 71 에 적은 남은 한계).
+- 손상 DB: 감시견 `check_once()` 가 `sqlite3.DatabaseError: file is not a database` 로 끝남 → 경보 없음, `run_forever` 는
+  WATCHDOG=1 을 보내지 않아 systemd 재시작이 반복될 뿐 DB 장애는 알리지 않음.
+- 그 밖에 코드 읽기로 확인: 감시견이 DB 를 못 읽으면 `CANCEL_UNCONFIRMED` 등 DB 에서 오던 경보가 '사라진' 것으로 보여
+  같은 프로세스가 RUNNING 이면 `RECOVERED:` 를 낼 수 있었다. 권한 오류 등 잠금이 아닌 읽기 오류는 `db_error` 로만 남고 경보가 없었다.
+  WAL 에서는 다른 프로세스의 쓰기 잠금이 감시견 읽기를 막지 않으므로, 쓰기 잠금이 길어도 감시견은 알 수 없었다.
+
+### 고친 것 (`4177a28`)
+1. 매매 프로세스 DB 상태를 밖으로: `Store` 가 연결을 감싸 읽기·쓰기 실패를 메모리(`DbHealth`)에 남긴다. 쓰기 성공만 쓰기 실패를
+   지운다(읽기·rollback 은 못 지움). heartbeat(파일)에 `db` 로 싣는다. heartbeat 와 알림 스냅샷은 Store 잠금을 0.5초까지만
+   기다리고, 못 잡으면 마지막 값과 메모리 HALT 를 싣는다(`store_busy`).
+2. 감시견 `DB_UNAVAILABLE`(critical): (a) 감시견 읽기가 `risk.db_unavailable_alert_s`(기본 30초) 넘게 잠김, (b) 잠금이 아닌 읽기 오류
+   (손상·권한)는 바로, (c) 한 번 읽었던 DB 파일이 없어짐, (d) 신선한 heartbeat 가 DB 쓰기·읽기 실패를 30초 넘게 보고.
+   메시지에 마지막 정상 읽기의 미정리 주문·취소 결과 미확정·HALT 를 넣는다. `_inspect_db` 는 모든 sqlite 오류·JSON 손상을 잡고,
+   이전 버전 DB 에 없는 `kv`/`alerts` 표는 건너뛴다.
+3. DB 를 못 읽는 동안 DB 에서 오던 경보는 유지한다(`RECOVERED:`/`CLEARED:`/재가동 메시지의 '경보 해제' 없음).
+4. 감시 시작 잠금: `settle()` 은 DB 오류로 예외를 내지 않는다. 시작 기록 실패는 부수 기록으로 넘기고 대조를 계속한다. 취소 의도
+   기록 실패(또는 같은 호출에서 이미 쓰기 실패)면 취소를 보내지 않고 WAIT(기한이면 HALT). 정리(DONE) 기록 실패는 WAIT 후 재시도.
+   그 밖의 DB 오류는 `_settle_db_error` 가 메모리·DB 의 '취소 상태 불명' 또는 기한 초과면 HALT, 아니면 WAIT. 재취소 없음.
+   감시기의 기한 저장도 실패해도 계속한다.
+5. 이전 버전 CANCELING 행: `python3 -m v29live.legacy_check copy|report` (읽기 전용·immutable, 원본 옆 `-wal`/`-shm` 이 있으면 거부,
+   사본 덮어쓰기 거부, DB 를 고치는 기능 없음)와 `DEPLOY_CHECKLIST.md` C5 절차. 자동 수정 없음.
+
+### 새 시험 `tests/test_item72_db_outage.py` (25건)
+| 묶음 | 확인 |
+|---|---|
+| 감시 시작 기록 실패 | 취소 결과 미기록 + 시작 기록 실패 → HALT, 재취소 0. DB 읽기도 실패하면 메모리 응답으로 판정(불명 → HALT, 모름 → WAIT). 기한 초과 + DB 오류 → HALT |
+| 운영 busy timeout(10초) 잠금 | 재시작 뒤 감시 시작 때 잠금 13초 → 같은 주기에서 메모리 HALT(주기 13.1초), 해제 뒤 DB 기록·신규 주문 0·재취소 0. 취소 시각이 지난 ACCEPTED 를 잠금 11초 동안 감시 → 취소 0·HALT 0·예외 0, 해제 뒤 취소 1회 |
+| 감시견 경보 | 매매 프로세스 쓰기 실패(실제 다른 프로세스 잠금) 31초 → `DB_UNAVAILABLE` 대체 웹훅 전달(감시견 읽기는 성공), 해제 뒤 2회 관측으로 `RECOVERED:DB_UNAVAILABLE`. 배타 잠금으로 읽기 불가 33초 → `DB_UNAVAILABLE`(취소 결과 미확정 1건 포함), 그동안 `CANCEL_UNCONFIRMED` 유지·`RECOVERED`/`CLEARED` 0. 30초 미만 잠금 → 경보 없음. 손상 DB → 바로 경보, `run_forever` 2주기 WATCHDOG=1 2회. 권한 000 → 바로 경보(root 면 건너뜀). 읽던 DB 가 없어짐 → 경보, 처음부터 없음 → 경보 없음 |
+| 재시작 중 긴 쓰기 잠금 | 잠금 14초 동안 재시작 → 시작 실패(`OperationalError`), 신규 주문 0·재취소 0, 그동안 감시견 `PROCESS_DOWN`·`CANCEL_UNCONFIRMED` 전달. 해제 뒤 재시작 → 첫 감시 HALT, 신규 주문 0, 취소 1회 유지 |
+| heartbeat·DbHealth | Store 잠금을 다른 스레드가 쥐어도 heartbeat 3초 안(`store_busy`, 메모리 HALT 포함). 문 종류 분류(쓰기 실패·rollback·읽기·begin immediate). 설정 기본값 30 |
+| legacy_check | 열 없는 이전 DB 의 CANCELING → `LEGACY_NO_COLUMN`, 원본·사본 해시 불변, 원본 옆 파일 생성 0. 마이그레이션 뒤 0/1 구분. `-wal` 있으면 거부(종료 코드 2), 미정리 없음 → 0 |
+
+바뀐 기존 시험: 없음. 이전 `test_item71_cancel_record.test_legacy_db_without_column_does_not_break_watchdog` 은 `rep["db"]` 에
+`db_error` 키가 없어 항상 통과하던 확인이었다. 이번에 키를 내보내자 `no such table: kv` 가 드러났고, 감시견이 없는 표를 건너뛰게 고쳤다
+(시험은 그대로).
+
+### 남은 한계
+- 다른 연결이 열려 있는 WAL DB 에서는 `locking_mode=EXCLUSIVE` 를 잡을 수 없어, '읽기 불가' 시험은 매매 프로세스의 DB 연결을 닫고
+  살아 있다고 가정(락·heartbeat 파일)한 상태로 했다. 실제 운영에서 읽기까지 막히는 경우(배타 잠금 모드·손상·권한)는 드물다.
+- 쓰기 잠금이 이어지는 동안 재시작하면 `Runner.start()` 가 `OperationalError` 로 끝난다(주문 0, systemd 가 재시작 반복). 그동안의
+  경보는 감시견 `PROCESS_DOWN`·`CANCEL_UNCONFIRMED` 와(잠금 시간이 기준을 넘으면) 실패한 시작이 남긴 heartbeat 가 아니라 감시견
+  읽기 기준이다. 시작 실패 자체를 별도 사건으로 내지는 않는다.
+- 매매 프로세스가 보고하는 쓰기 실패는 실패한 쓰기가 있어야 생긴다. 쓰기를 시도하지 않는 동안(미정리 주문 없음·장외)에는 잠금이 길어도
+  `DB_UNAVAILABLE` 이 나가지 않는다.
+- 이전 버전 CANCELING 행은 여전히 즉시 경보 대상이 아니다(설계상, C5 절차로 사람이 대조).
+
+## item 72 — 전체 실행 기록
+
+이 절의 값만 해당 커밋의 전체 실행 결과다. 위 절들의 건수는 그 절의 커밋 기준이다.
+
+### 구현 커밋 `4177a28` (1/3단계, GCP 서버, Python 3.10.12, 작업 트리 깨끗함 `git status --porcelain` 0줄)
+
+```bash
+python3 -X utf8 -m unittest discover -s v29live/tests -t .
+# Ran 207 tests in 345.483s
+# OK (skipped=1)
+# real 5m45.742s
+```
+- 건너뛴 1건: `test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` (`V29_REPRO_CSV` 미설정).
+- 실패 0, 오류 0. 기준 `3096dc7` 의 시험 182건 + 새 25건 = 207건.
+- 같은 실행의 측정 출력: `[item71] lock 13s, busy timeout 10s: cancel->HALT(memory block) 10.1s, watch cycle 13.1s`,
+  `[item72] lock at watch start (13s, busy 10s): watch cycle 13.1s, HALT in memory`.
+- 참고(최종 아님): 이 커밋 전 작업 중 실행에서 item 70 시험 4건이 실패했다(시험 대역이 DB 없이 heartbeat 만 쓰는데 'DB 없음'을
+  장애로 본 탓). '한 번 읽었던 DB 가 없어짐'만 장애로 보게 고친 뒤 위 실행에서 통과. 또 다른 시험 실행과 겹쳐 돌린 기준 실행에서
+  item 71 의 시간 단정(`t_halt < 12.0`, 실측 13.07)이 1회 실패했고, 단독·위 실행에서는 10.1초로 통과했다(부하 의존 시간 단정).
+
+### 미실행 (이 단계)
+- 2단계 시험 보강·3단계 교차 검증 뒤의 최종 커밋 전체 실행: **미실행** (다음 워커가 이 절에 커밋별로 추가).
+- Windows 실행, 실제 systemd 아래 DB 잠금 시험, 운영 크기 DB, 실제 외부 채널 사람 수신 확인, 실제 키움 주문 수명주기: **미검증**.
