@@ -1183,3 +1183,68 @@ time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
 - 같은 실행의 측정 출력: `[item71] lock held until released, busy timeout 10s: cancel->HALT(memory block) 10.1s, watch cycle 10.1s`,
   `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.0s, HALT in memory`.
 - 이 기록을 담은 문서 커밋은 `e7fba41` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
+
+## item 73 — 3/3단계 교차 검증 (2026-12-13)
+
+대상 `b258dea..a4520ae` (`faa1de5`·`6ef9f09`·`e7fba41`·`a4520ae`). 앞 단계 보고·VERIFY 기록을 믿지 않고 코드 diff 를 읽고 시험을 직접 돌렸다.
+실전·모의 주문 0건, 실제 키움·텔레그램·외부 네트워크 0건, 실전 설정·DB·계좌·키 접근 0건. 기존 유닛·서비스·프로세스 변경 없음,
+부하 시험·재부팅·서버 적용 없음. 결함 주입은 저장소 밖 임시 사본에서 했다(작업 트리는 건드리지 않음).
+
+### 지시문 4가지 반영 판정
+| # | 지시 | 판정 | 근거 (직접 확인) |
+|---|---|---|---|
+| 1 | DB 읽기 불가 시 실패 폐쇄: 신규 주문 차단·경보 유지·복구 뒤 중복 취소 없음 | 통과 | `_settle_db_error` 가 읽기 실패 때 마지막으로 읽은 행으로 기한·취소 불명을 판정(HALT), `db_block_reason` 은 DB 를 읽지 않고 `prepare`·`block_reason` 에서 막음. `ORDER_UNVERIFIED` 는 heartbeat 목록이 빌 때만 해제. 결함 주입 G2(차단 판정 제거)·G6(감시견이 목록 무시)을 기존 시험이 잡음. 실제 페이지 손상 시험에서 복구 뒤 취소 1건·DONE·차단 해제 |
+| 2 | WAL 작업 사본 (원본 안 엶·WAL 제거 없음·C5 모순 해소) | 통과 | `make_copy` 는 원본·`-wal` 을 `shutil.copyfile` 바이트 복사만 하고 sqlite 로는 임시 사본만 연다. 원본 쪽 파일을 지우는 코드 없음(`os.remove` 는 이 호출이 만든 `dst` 만). C5 2단계 `cp` 안내 폐기 명시. 결함 주입 G3(원본을 sqlite 로 먼저 열기)을 기존 시험 3건이 잡음 |
+| 3 | legacy_check 엄격화 (0 의 의미, 스키마 누락·알 수 없는 상태 → 0 아님) | 통과 (빈틈 b 고침) | 종료 코드 0 의 한계가 docstring·출력·체크리스트에 있음. 스키마 누락·알 수 없는 상태는 3 |
+| 4 | 경보 해제 구분·오탐·측정 | 통과 (빈틈 c 고침) | 해제 문구가 실제 쓰기 성공 / 잠금 확인뿐 / 감시견 읽기뿐을 구분하고 "계좌 대조는 이 알림으로 확정되지 않음". 결함 주입 G1(잠금 확인이 쓰기 실패를 지움)을 기존 시험이 잡음. 측정은 2단계 기록(합성 DB 1×·10×·20×, 사용자 systemd 유닛) |
+
+### 2단계가 남긴 빈틈 판단과 수정 (커밋 `f6f3551`)
+| | 빈틈 | 판단 | 수정 |
+|---|---|---|---|
+| a | `copy --lock <없는 경로>` 가 실행 중 서비스에서도 종료 코드 0 | 지시문 2(서비스 정지 확인) 위반 → 고침 | `--lock` 경로가 없거나·폴더이거나·열 수 없으면 거부(종료 코드 2). 락 파일은 종료 뒤에도 남으므로 정지한 서비스는 영향 없음 |
+| b | `report` 가 `cancel_pending='abc'` 에서 `ValueError` 역추적·종료 코드 1, 2·-1 은 "결과 기록됨"으로 분류 | 지시문 3(알 수 없는 값은 판단 불가) 위반 → 고침 | 0·1 이 아닌 값(문자열·NULL·2·-1·실수·blob)은 `CANCEL_PENDING_UNKNOWN`, 행 상태와 무관하게 종료 코드 3. 판정·출력 중 예상 못 한 예외도 3 |
+| c | orders 표만 손상되면 kv 읽기 성공이 heartbeat `read_fail_since` 를 지움 | 지시문 4(해제를 실제 성공과 구분) 위반 → 고침 | `DbHealth` 가 읽기 실패를 표별로 둔다(`read_fail_tables`). 같은 표 읽기 성공만 그 표 실패를 지운다. 표를 모르는 읽기(pragma)의 실패는 어떤 읽기 성공이든 지운다(이전 동작) |
+
+남긴 것: `--lock` 을 아예 빼면 락 확인 없이 복사 전후 해시만 본다(체크리스트 절차는 항상 `--lock` 을 준다). 한 번 실패한 뒤 다시
+읽지 않는 표가 있으면 `read_fail_since` 가 남는다(실패 쪽으로 남음. 이미 난 경보가 풀리지 않는 방향이고 새 경보는 `db_fail_recent_s` 가 막는다).
+
+### 새 시험 `tests/test_item73_crosscheck.py` (14건)
+- `TestCopyLockPathStrict` (3): 락을 잡고 연결을 연 서비스 + 오타 `--lock` → 거부·원본 폴더 불변·락 파일 안 만듦. 폴더·권한 0 락 경로 → 거부. 해제된 락 파일 → 사본 생성.
+- `TestReportUnknownCancelPending` (4): `'abc'`·2·-1·NULL·1.5·blob → `report()`·CLI(텍스트·`--json`) 모두 3, 역추적 없음. DONE 행의 이상한 값도 3. 0·1·`'1'`(정수로 저장) 은 의미 유지(1). 예상 못 한 예외 → 3.
+- `TestDbHealthReadFailurePerTable` (3): 다른 표·pragma 성공이 지우지 않음, 같은 표 성공이 지움, 두 표 실패 시 남은 가장 오래된 시각, 스냅샷은 복사본.
+- `TestRealCorruptionHeartbeatKeepsReadFailure` (1): 실제 orders 루트 페이지 손상 + kv 읽기 성공 → heartbeat `read_fail_since` 유지, 30초 뒤 감시견이 "매매 프로세스 DB 읽기 실패" 로 `DB_UNAVAILABLE`, 복구 뒤 지워짐·취소 0.
+- `TestSettleBookkeepingFailureKeepsGate` (3): 아래 결함 주입에서 기존 시험이 놓친 두 곳. settle 의 감시 기록 실패 → 차단 유지·취소 보류, 다음 정상 settle 에서 해제·취소 정확히 1건. `mark_done` 실패 → 차단 유지, 복구 뒤 DONE·재취소 없음. DB 행이 없는 미확인 주문은 깨끗한 목록 읽기로 풀리지 않음.
+
+### 결함 주입 (저장소 밖 임시 사본, 한 번에 하나)
+| # | 넣은 결함 | 결과 |
+|---|---|---|
+| F1 | `_check_lock_path` 호출 제거 | 새 시험 2건 실패 |
+| F2 | `cancel_pending` 을 예전처럼 `int(...)` 로 분류·판단 불가에서 제외 | 새 시험 2건 실패(1건은 `ValueError`) |
+| F3 | 읽기 성공이 모든 표의 실패를 지움 | 새 시험 3건 실패(실제 손상 시험 포함) |
+| F4 | `main` 의 예상 못 한 예외 → 3 처리 제거 | 새 시험 1건 실패 |
+| G1 | 잠금 확인(probe) 성공이 쓰기 실패도 지움 | 기존 `test_item73` 1건 실패 |
+| G2 | `prepare`·`block_reason` 의 메모리 차단 제거 | 기존 2건 실패 |
+| G3 | `make_copy` 가 원본을 sqlite 로 먼저 열어 읽음 | 기존 3건 실패 |
+| G4 | `release_closed_unverified` 가 행 상태와 무관하게 해제 | **기존 시험 통과(놓침)** → 새 시험 1건 실패 |
+| G5 | settle 이 부수 기록 실패에도 차단을 해제 | **기존 시험 통과(놓침)** → 새 시험 2건 실패 |
+| G6 | 감시견이 heartbeat `order_unverified` 를 무시 | 기존 3건 실패 |
+
+### 미검증 (코드·시험만으로 완료 처리할 수 없음)
+실제 외부 채널 사람 수신 확인, 실제 키움 주문 수명주기(취소·체결·잔고 대조), Windows 실행, 시스템(root)·운영 유닛 아래 DB 잠금,
+실제 운영 DB 크기(측정은 합성 DB 가정), `disk I/O error`·디스크 가득 참.
+
+### 교차 검증 최종 코드 커밋 `f6f3551` 전체 실행 (GCP 서버, Python 3.10.12, 작업 트리 깨끗함, 다른 시험·측정과 겹치지 않게 단독)
+
+```bash
+time python3 -X utf8 -m unittest discover -s v29live/tests -t . -v
+# Ran 272 tests in 389.907s
+# OK (skipped=1)
+# real 6m30.176s
+```
+- 실행 272, 통과 271, 건너뜀 1, 실패 0, 오류 0. `e7fba41` 의 258건 + 새 14건(`test_item73_crosscheck`).
+- 건너뛴 1건: `test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` (`V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀`).
+- 같은 실행의 측정 출력: `[item71] lock held until released, busy timeout 10s: cancel->HALT(memory block) 10.1s, watch cycle 10.1s`,
+  `[item72] lock at watch start (held until HALT, busy 10s): watch cycle 10.0s, HALT in memory`.
+- 실행 뒤 `systemctl --user list-units --all 'v29-item71-test-*'` 0건, 사용자 유닛 폴더에 `v29-item71-test-*` 파일 없음, 이 실행이 새로 남긴 `/tmp/v29live-test-*` 없음.
+- 참고(최종 아님): 교차 검증 시작 때 `a4520ae` 전체 실행도 258건 OK(skipped=1)였으나 실행 도중 수정을 시작해 CLI 하위 프로세스 시험 일부가 수정본을 읽었을 수 있어 기록으로 쓰지 않는다.
+- 이 기록을 담은 문서 커밋은 `f6f3551` 위에 VERIFY.md 만 바꾼다(코드·시험 변경 없음).
