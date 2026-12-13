@@ -18,8 +18,13 @@ measure 가 재는 것 (각 연산을 잠금 중에 한 번씩, 벽시계 초):
 - Store 열기 (재시작의 첫 단계: 스키마 확인·열 추가)          -> 결과·지연
 - 잠금 해제 뒤 첫 put 지연
 
-systemd 실측(다음 워커): 잠금 프로세스를 `systemd-run --user --unit=v29-item73-locker python3 -c ...` 처럼 격리 유닛으로
-띄우고 `measure --external-lock` 으로 같은 연산을 잰다 (잠금 시작·해제는 그 유닛이 한다). 실전 유닛·서비스는 쓰지 않는다.
+systemd 실측 (item 73 2단계): `systemd` 하위 명령은 잠금 프로세스를 시험 전용 **임시(transient) 사용자 유닛**
+(`systemd-run --user`, 이름은 systemd_lab 접두사 `v29-item71-test-dblock-...`, 디스크에 유닛 파일 없음)으로 띄운다.
+    python3 -X utf8 -m v29live.measure_db_lock systemd --db /tmp/v29-measure/synth.db [--hold-s 60]
+재는 것: 유닛 시작 -> 잠금 획득 시간, 잠금 중 위 연산들(measure 와 같음), 그리고 운영자가 잠금을 잡은 유닛을
+`systemctl --user stop`(SIGTERM) / `systemctl --user kill --signal=SIGKILL` 했을 때 그 사이 busy timeout(10초) 안에서
+기다리던 매매 프로세스 쓰기(Store.put)가 성공하기까지의 시간(잠금 해제 지연). 끝나면 성공·실패와 무관하게
+그 유닛들을 멈추고(reset-failed 포함) 남은 유닛이 없는지 확인해 결과에 적는다. 실전 유닛·서비스는 쓰지 않는다.
 """
 import argparse
 import json
@@ -28,6 +33,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from .store import Store
@@ -146,6 +152,121 @@ def measure(db, hold_s=15.0, external_lock=False):
     return out
 
 
+SYSTEMD_PREFIX = "v29-item71-test-dblock-"     # systemd_lab 의 시험 전용 접두사 (v29-item71-test-) 아래
+
+
+def _sd_env():
+    from .systemd_lab.lab import user_env
+    return user_env()
+
+
+def _sctl(*args, timeout=30):
+    for a in args:
+        if a.endswith(".service") and not a.startswith(SYSTEMD_PREFIX):
+            raise Refuse("시험 전용 접두사가 아닌 유닛: %s" % a)
+    return subprocess.run(["systemctl", "--user"] + list(args), env=_sd_env(), capture_output=True, text=True,
+                          timeout=timeout)
+
+
+def _sd_start_locker(unit, db, flag, hold_s):
+    if not unit.startswith(SYSTEMD_PREFIX):
+        raise Refuse("시험 전용 접두사가 아닌 유닛: %s" % unit)
+    if os.path.exists(flag):
+        os.remove(flag)
+    t0 = time.monotonic()
+    r = subprocess.run(["systemd-run", "--user", "--unit=" + unit, "--collect", "--quiet",
+                        "--property=RuntimeMaxSec=%d" % int(hold_s + 120),
+                        sys.executable, "-c", LOCKER, os.path.abspath(db), os.path.abspath(flag), str(hold_s)],
+                       env=_sd_env(), capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise Refuse("systemd-run 실패: %s" % (r.stderr or r.stdout).strip())
+    while not os.path.exists(flag):
+        if time.monotonic() - t0 > 20:
+            raise Refuse("유닛이 잠금을 잡지 못함: %s" % unit)
+        time.sleep(0.005)
+    return round(time.monotonic() - t0, 3)
+
+
+def _sd_main_pid(unit):
+    r = _sctl("show", unit, "-p", "MainPID", "--value")
+    try:
+        return int((r.stdout or "0").strip() or 0)
+    except ValueError:
+        return 0
+
+
+def _sd_release(unit, how, s):
+    """유닛이 잠금을 잡은 채로 매매 프로세스 쓰기(busy 10초)를 시작하고 1초 뒤 유닛을 멈춘다 -> 쓰기 성공까지의 지연."""
+    box = {}
+
+    def writer():
+        box.update(_timed(lambda: s.put("measure_put", time.time()) or "ok"))
+        box["done_at"] = time.monotonic()
+
+    th = threading.Thread(target=writer, daemon=True)
+    t_start = time.monotonic()
+    th.start()
+    time.sleep(1.0)
+    pid = _sd_main_pid(unit)
+    t_stop = time.monotonic()
+    if how == "stop":
+        r = _sctl("stop", unit)
+    else:
+        r = _sctl("kill", "--signal=SIGKILL", unit)
+    t_cmd = time.monotonic()
+    th.join(timeout=15)
+    out = {"how": how, "locker_pid_seen": pid > 0, "systemctl_rc": r.returncode,
+           "systemctl_cmd_s": round(t_cmd - t_stop, 3), "put": {k: box.get(k) for k in ("s", "result", "error")}}
+    if "done_at" in box:
+        out["put_done_after_stop_cmd_s"] = round(box["done_at"] - t_stop, 3)
+        out["put_waited_total_s"] = round(box["done_at"] - t_start, 3)
+    return out
+
+
+def measure_systemd(db, hold_s=60.0):
+    """systemd 사용자 매니저 아래 격리 유닛이 잡은 쓰기 잠금에서 같은 연산을 잰다. 유닛은 반드시 정리한다."""
+    _require_synthetic(db)
+    tag = "%d-%d" % (os.getpid(), int(time.time()))
+    units = [SYSTEMD_PREFIX + tag + "-a.service", SYSTEMD_PREFIX + tag + "-b.service"]
+    flag = db + ".locked-flag"
+    out = {"hold_s": hold_s, "bytes": os.path.getsize(db), "units": [u[len(SYSTEMD_PREFIX):] for u in units]}
+    s = None
+    try:
+        out["unit_start_to_lock_s"] = _sd_start_locker(units[0], db, flag, hold_s)
+        lock_t0 = time.monotonic()
+        out["store_open_under_lock"] = _timed(lambda: Store(db, synchronous="NORMAL").close() or "ok")
+        s = Store(db, synchronous="NORMAL")
+        out["probe_write"] = _timed(s.probe_write)
+        out["write_check"] = _timed(lambda: s.write_check("measure"))
+        out["put_prod_busy_timeout"] = _timed(lambda: s.put("measure_put", time.time()) or "ok")
+
+        def wd_read():
+            con = sqlite3.connect("file:%s?mode=ro" % os.path.abspath(db), uri=True, timeout=0.5)
+            try:
+                return con.execute("select count(*) from orders where state in "
+                                   "('SENDING','ACCEPTED','UNKNOWN','CANCELING','HALT')").fetchone()[0]
+            finally:
+                con.close()
+        out["watchdog_read"] = _timed(wd_read)
+        out["elapsed_under_lock_s"] = round(time.monotonic() - lock_t0, 3)
+        out["release_by_stop"] = _sd_release(units[0], "stop", s)
+        out["unit_b_start_to_lock_s"] = _sd_start_locker(units[1], db, flag, hold_s)
+        out["release_by_sigkill"] = _sd_release(units[1], "sigkill", s)
+        out["put_after_release"] = _timed(lambda: s.put("measure_put", time.time()) or "ok")
+        out["db_health"] = s.health.snapshot()
+    finally:
+        if s is not None:
+            s.close()
+        for u in units:
+            _sctl("stop", u)
+            _sctl("reset-failed", u)
+        if os.path.exists(flag):
+            os.remove(flag)
+        r = _sctl("list-units", "--all", "--plain", "--no-legend", SYSTEMD_PREFIX + "*")
+        out["leftover_units"] = [ln.split()[0] for ln in (r.stdout or "").splitlines() if ln.strip()]
+    return out
+
+
 def copy_time(db):
     _require_synthetic(db)
     from . import legacy_check as LC
@@ -177,12 +298,17 @@ def main(argv=None):
     m.add_argument("--external-lock", action="store_true", help="잠금은 다른 곳(systemd 격리 유닛)이 잡는다")
     c = sub.add_parser("copy-time")
     c.add_argument("--db", required=True)
+    y = sub.add_parser("systemd")
+    y.add_argument("--db", required=True)
+    y.add_argument("--hold-s", type=float, default=60.0)
     ns = ap.parse_args(argv)
     try:
         if ns.cmd == "synth":
             out = synth(ns.db, ns.orders, ns.events, ns.alerts)
         elif ns.cmd == "measure":
             out = measure(ns.db, ns.hold_s, ns.external_lock)
+        elif ns.cmd == "systemd":
+            out = measure_systemd(ns.db, ns.hold_s)
         else:
             out = copy_time(ns.db)
     except Refuse as e:
