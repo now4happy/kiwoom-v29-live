@@ -307,7 +307,7 @@ class TestWalCopyGaps(unittest.TestCase):
             LC.make_copy(self.src, self.dst)
         self.assert_no_output()
         self.assertEqual(self.listing(), before)
-        self.assertEqual(LC.main(["copy", "--src", self.src, "--dst", self.dst]), LC.EXIT_REFUSE)
+        self.assertEqual(LC.main(["copy", "--src", self.src, "--dst", self.dst, "--no-lock"]), LC.EXIT_REFUSE)
         self.assert_no_output()
 
     def test_torn_wal_tail_keeps_last_committed_state_and_original_unchanged(self):

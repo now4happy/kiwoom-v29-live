@@ -11,11 +11,15 @@ item 71 이전 버전에서 이미 CANCELING 이던 행은 새 코드가 처음 
           지우거나 고치지 않는다 (`-shm` 은 복사하지 않음: sqlite 가 WAL 에서 다시 만든다). 복사 전후 원본·WAL 해시가
           다르면(누가 쓰는 중) 거부한다. --lock 을 주면 매매 프로세스 락이 잡혀 있을 때 거부하고, 그 락 파일이
           없거나(경로 오타)·열 수 없어도 거부한다.
+          item 74: 락이 비어 있으면 이 도구가 그 락을 **잡고 복사가 끝날 때까지(사본 마무리·전후 해시 검사 포함) 쥔다**.
+          그동안 매매 프로세스를 시작하면 SingleInstance 가 '이미 실행 중'으로 거부된다. 락 파일은 새로 만들지도,
+          내용(pid)을 고치지도 않는다. CLI 는 --lock 또는 --no-lock 중 하나를 반드시 받는다: 둘 다 없으면 거부(종료 코드 2).
+          --no-lock 은 락 없이 전후 해시만 보며(서비스 정지를 보장하지 않음) 경고를 낸다.
           WAL 을 떼고 원본을 immutable 로 열면 체크포인트되지 않은 변경을 놓치므로 그렇게 하지 않는다.
 - report: 작업 사본을 immutable 읽기 전용으로 열어 미정리 주문·HALT·미반영 체결·엔진 연결 불일치·스키마 누락·
           알 수 없는 주문 상태를 보여 준다. `-wal`/`-shm` 이 옆에 있으면(=원본이거나 copy 로 만들지 않은 사본) 거부한다.
 
-    python3 -X utf8 -m v29live.legacy_check copy --src <원본.db> --dst <작업사본.db> [--lock <매매 락 파일>]
+    python3 -X utf8 -m v29live.legacy_check copy --src <원본.db> --dst <작업사본.db> (--lock <매매 락 파일> | --no-lock)
     python3 -X utf8 -m v29live.legacy_check report --db <작업사본.db> [--json]
 
 종료 코드(report):
@@ -23,10 +27,12 @@ item 71 이전 버전에서 이미 CANCELING 이던 행은 새 코드가 처음 
       **안전 점검 완료가 아니다**: 계좌(미체결·체결·잔고) 대조, 매매·감시견 프로세스 상태, 설정은 보지 않는다.
   1 = 사람이 계좌와 대조할 것이 있음 (미정리 주문·미반영 체결·HALT·엔진 연결 불일치).
   2 = 열 수 없음/거부.
-  3 = 판단 불가: 필수 스키마(표·열) 누락, 알 수 없는 주문 상태, 0·1 이 아닌 cancel_pending, kv 손상, 예상 못 한 오류.
+  3 = 판단 불가: 필수 스키마(표·열) 누락, 알 수 없는 주문 상태, 0·1 이 아닌 cancel_pending, kv 손상, 예상 못 한 오류,
+      (item 74) DONE 인데 settled_at 이 없음(applied_at 유무는 따로 표시), filled_qty 가 없음·정수 아님·음수·qty 초과.
       0 으로 통과시키지 않는다. 계좌 대조 필수.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -85,11 +91,6 @@ def _fingerprint(path):
     return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": _sha256(path)}
 
 
-def _lock_held(lock_path):
-    from .watchdog import _default_lock_held
-    return _default_lock_held(os.path.abspath(lock_path))
-
-
 def _check_lock_path(lock_path):
     """item 73 교차 검증: --lock 경로가 실제 락 파일인지 확인한다. 없는 경로(오타)·폴더·열 수 없는 파일이면 '락 없음'(=정지)으로
     보지 않고 거부한다. 매매 프로세스는 시작 때 락 파일을 만들고 종료 뒤에도 지우지 않으므로(lock.py), 한 번이라도 실행된
@@ -106,10 +107,47 @@ def _check_lock_path(lock_path):
     os.close(fd)
 
 
+@contextlib.contextmanager
+def _hold_lock(lock_path):
+    """item 74: 매매 락을 잡아 with 블록이 끝날 때까지 쥔다. 이미 잡혀 있으면(실행 중) 거부.
+
+    한 번 확인하고 놓으면 확인과 복사 사이·복사 중에 서비스가 다시 시작될 수 있다. 쥐고 있는 동안에는 매매 프로세스의
+    SingleInstance.acquire 가 AlreadyRunning 으로 실패한다. 파일은 만들지 않고(O_CREAT 없음) 내용(pid)도 고치지 않는다."""
+    p = os.path.abspath(lock_path)
+    _check_lock_path(p)
+    try:
+        fd = os.open(p, os.O_RDWR)
+    except OSError as e:
+        raise RefuseError("--lock 락 파일을 열 수 없음: %s: %s" % (p, e))
+    locked = False
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, 0)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            raise RefuseError("매매 프로세스 락이 잡혀 있음 (실행 중): 서비스를 멈춘 뒤 다시 하세요: %s" % p) from None
+        yield p
+    finally:
+        try:
+            if locked and os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, 0)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)     # flock 은 fd 를 닫으면 풀린다
+
+
 def make_copy(src, dst, lock_path=None):
     """서비스 정지 상태의 원본(.db + 있으면 -wal)에서 WAL 을 반영한 일관된 작업 사본을 만든다. -> 결과 dict.
 
-    원본은 sqlite 로 열지 않는다 (바이트 복사만). 원본 옆의 -wal/-shm 을 지우거나 만들지 않는다. dst 가 있으면 거부."""
+    원본은 sqlite 로 열지 않는다 (바이트 복사만). 원본 옆의 -wal/-shm 을 지우거나 만들지 않는다. dst 가 있으면 거부.
+    lock_path 가 있으면 그 락을 복사 전체 동안 쥔다 (item 74). 없으면 락 확인 없이 전후 해시만 본다(CLI 는 --no-lock 필요)."""
     src = os.path.abspath(src)
     dst = os.path.abspath(dst)
     if not os.path.isfile(src):
@@ -124,10 +162,11 @@ def make_copy(src, dst, lock_path=None):
     dst_dir = os.path.dirname(dst) or "."
     if not os.path.isdir(dst_dir):
         raise RefuseError("사본 폴더 없음: %s" % dst_dir)
-    if lock_path:
-        _check_lock_path(lock_path)
-        if _lock_held(lock_path):
-            raise RefuseError("매매 프로세스 락이 잡혀 있음 (실행 중): 서비스를 멈춘 뒤 다시 하세요: %s" % lock_path)
+    with (_hold_lock(lock_path) if lock_path else contextlib.nullcontext()):
+        return _make_copy_locked(src, dst, dst_dir)
+
+
+def _make_copy_locked(src, dst, dst_dir):
     if os.path.exists(src + "-journal"):
         raise RefuseError("%s-journal 이 있음: 롤백 저널 모드의 미완료 트랜잭션. 사람이 확인하세요" % os.path.basename(src))
 
@@ -212,6 +251,31 @@ def _pending_known(v):
     return isinstance(v, int) and not isinstance(v, bool) and v in (0, 1)
 
 
+def _blank(v):
+    """시각 열이 비었는지: NULL 또는 공백 문자열."""
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+def _int_value(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _filled_problem(r):
+    """item 74: filled_qty 가 판정에 쓸 수 없는 값이면 이유 문자열, 괜찮으면 None."""
+    f, q = r.get("filled_qty"), r.get("qty")
+    if f is None:
+        return "filled_qty 없음(NULL)"
+    if not _int_value(f):
+        return "filled_qty 가 정수가 아님 (%r)" % (f,)
+    if f < 0:
+        return "filled_qty 음수 (%d)" % f
+    if not _int_value(q) or q <= 0:
+        return "qty 가 양의 정수가 아님 (%r)" % (q,)
+    if f > q:
+        return "filled_qty(%d) 가 qty(%d) 보다 큼" % (f, q)
+    return None
+
+
 def report(db):
     con = _open_copy(db)
     con.row_factory = sqlite3.Row
@@ -251,12 +315,26 @@ def report(db):
             else:
                 d["class"] = CLASS_OPEN
             rows.append(d)
-        unapplied = []
+        unapplied, done_unsettled, bad_filled = [], [], []
         if "applied_at" in cols and "settled_at" in cols:
-            unapplied = [{"id": r["id"], "code": r["code"], "side": r["side"], "qty": r["qty"],
-                          "filled_qty": r["filled_qty"], "settled_at": r["settled_at"]}
-                         for r in all_rows if r["state"] == "DONE" and r["settled_at"] is not None
-                         and r["applied_at"] is None]
+            for r in all_rows:
+                if r["state"] != "DONE":
+                    continue
+                if _blank(r["settled_at"]):
+                    # item 74: 정리 시각 없는 DONE 은 새 코드가 원장 반영 대상으로 보지 않는다(unapplied_orders 조건).
+                    # 반영됐는지 DB 만으로 알 수 없으므로 0·1 이 아니라 판단 불가. applied_at 유무는 따로 표시한다.
+                    done_unsettled.append({"id": r["id"], "code": r["code"], "side": r["side"], "qty": r["qty"],
+                                           "filled_qty": r["filled_qty"], "applied_at": r["applied_at"],
+                                           "applied_missing": _blank(r["applied_at"])})
+                elif _blank(r["applied_at"]):
+                    unapplied.append({"id": r["id"], "code": r["code"], "side": r["side"], "qty": r["qty"],
+                                      "filled_qty": r["filled_qty"], "settled_at": r["settled_at"]})
+        if "filled_qty" in cols and "qty" in cols:
+            for r in all_rows:
+                why = _filled_problem(r)
+                if why:
+                    bad_filled.append({"id": r["id"], "code": r["code"], "state": r["state"], "qty": r["qty"],
+                                       "filled_qty": r["filled_qty"], "reason": why})
         halts, links, malformed = {}, {}, []
         if "kv" in tables:
             for k, v in con.execute("select key, value from kv where key='halts' or key like 'link:%'"):
@@ -294,7 +372,8 @@ def report(db):
         if r["state"] == "HALT" and r["code"] not in halts:
             mismatches.append({"kind": HALT_ORDER_NO_KV, "code": r["code"],
                                "detail": "주문 #%s 상태 HALT 인데 kv halts 에 종목 없음" % r["id"]})
-    undecidable = bool(schema_missing or unknown_states or malformed or unknown_pending)
+    undecidable = bool(schema_missing or unknown_states or malformed or unknown_pending or done_unsettled
+                       or bad_filled)
     needs_reconcile = bool(rows or unapplied or halts or mismatches)
     if undecidable:
         exit_code = EXIT_UNDECIDABLE
@@ -311,6 +390,8 @@ def report(db):
         "unknown_cancel_pending": unknown_pending,
         "open_orders": rows,
         "unapplied_done": unapplied,
+        "done_without_settled": done_unsettled,
+        "bad_filled_qty": bad_filled,
         "halts": halts,
         "engine_links": links,
         "link_halt_mismatches": mismatches,
@@ -326,8 +407,8 @@ EXIT_MEANING = {
              "안전 점검 완료 아님 (계좌 대조·프로세스·감시견·설정은 보지 않음)",
     EXIT_RECONCILE: "사람이 계좌와 대조할 것이 있음",
     EXIT_REFUSE: "열 수 없음/거부",
-    EXIT_UNDECIDABLE: "판단 불가 (필수 스키마 누락·알 수 없는 주문 상태·알 수 없는 cancel_pending 값·kv 손상·예상 못 한 "
-                      "오류): 계좌 대조 필수, 0 으로 보지 않음",
+    EXIT_UNDECIDABLE: "판단 불가 (필수 스키마 누락·알 수 없는 주문 상태·알 수 없는 cancel_pending 값·kv 손상·"
+                      "정리 시각 없는 DONE·비정상 filled_qty·예상 못 한 오류): 계좌 대조 필수, 0 으로 보지 않음",
 }
 
 GUIDE = {
@@ -350,6 +431,12 @@ def format_text(rep):
     for u in rep.get("unknown_cancel_pending") or []:
         out.append("알 수 없는 cancel_pending 값 (판단 불가): #%s %s state=%s cancel_pending=%r" % (
             u["id"], u["code"], u["state"], u["cancel_pending"]))
+    for r in rep.get("done_without_settled") or []:
+        out.append("정리 시각 없는 DONE (판단 불가): #%s %s %s %s/%s주 settled_at 없음, %s" % (
+            r["id"], r["code"], r["side"], r["filled_qty"], r["qty"],
+            "applied_at 도 없음 (원장 반영 기록 없음)" if r["applied_missing"] else "applied_at=%s" % r["applied_at"]))
+    for r in rep.get("bad_filled_qty") or []:
+        out.append("비정상 filled_qty (판단 불가): #%s %s state=%s %s" % (r["id"], r["code"], r["state"], r["reason"]))
     if not rep["open_orders"]:
         out.append("미정리 주문 없음")
     for r in rep["open_orders"]:
@@ -375,13 +462,23 @@ def main(argv=None):
     c = sub.add_parser("copy")
     c.add_argument("--src", required=True)
     c.add_argument("--dst", required=True)
-    c.add_argument("--lock", default=None, help="매매 프로세스 락 파일 (잡혀 있으면 거부)")
+    g = c.add_mutually_exclusive_group()
+    g.add_argument("--lock", default=None,
+                   help="매매 프로세스 락 파일 (잡혀 있으면 거부, 비어 있으면 복사가 끝날 때까지 이 도구가 쥔다)")
+    g.add_argument("--no-lock", action="store_true",
+                   help="락 없이 복사 (서비스 정지를 보장하지 않음: 경고). 절차에서는 쓰지 않는다")
     r = sub.add_parser("report")
     r.add_argument("--db", required=True)
     r.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "copy":
+            if not a.lock and not a.no_lock:
+                raise RefuseError("--lock <매매 락 파일> 이 필요함 (복사 중 서비스 재시작을 막기 위해 락을 쥔다). "
+                                  "락 없이 하려면 --no-lock 을 명시")
+            if a.no_lock:
+                print("경고: --no-lock: 락을 쥐지 않으므로 복사 중 서비스 시작을 막지 못한다. 전후 해시 검사는 변경 "
+                      "발견 보조일 뿐 서비스 정지를 보장하지 않는다", file=sys.stderr)
             info = make_copy(a.src, a.dst, lock_path=a.lock)
             print("작업 사본을 만들었습니다: %s (원본·WAL 은 열지도 바꾸지도 않음)" % a.dst)
             print("원본 sha256=%s  WAL=%s  사본 sha256=%s" % (
