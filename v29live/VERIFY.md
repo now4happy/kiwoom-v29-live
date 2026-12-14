@@ -2434,6 +2434,25 @@ sudo -n systemctl start kiwoom-v29-live.service
   4. **`kiwoom_client.py` `query()`의 비-dict 응답 가드 부재 (`v29live/kiwoom_client.py:282-284`)**: `ensure_token()`에는 `isinstance(data, dict)` 검사가 추가되었으나 `query()`는 `_send()` 반환 `data`가 dict임을 가정하고 `data.get(...)`을 직접 호출한다.
   5. **기존 테스트 타이밍 메모 (`test_independent_monitoring.py:1324-1328`)**: `test_restart_during_outage_restores_deadlines_and_recovers`는 단독 실행(`3.100s`)과 최종 전체 363건 실행 모두 통과했으나, CPU 부하가 높은 환경에서는 `CODE in recovered.halts()`(`_unpersisted_halts` 선반영) 직후 `halt()`가 `alerts` 행을 적재하기 전에 `pending_count == 0`을 검사할 여지가 있다.
 
+---
+
+### 7. item 88 보완 수정(3건) 검토 및 추가 회귀 테스트 결과 (2026-12-14)
+
+- **기준 커밋**: `b171061fb0500b83ee83ee10bd45e95b2301ce3c` (1단계 `item-88-v29-live` 보완 수정 반영; `kiwoom-v29-item88-regression` fast-forward 완료)
+- **프로덕션 `.py` 무변경 확인**: `v29live/engine_v29.py` SHA-256(`b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`) 불변, `kiwoom_client.py`·`runner.py`·`__main__.py` 무수정(`/opt/kiwoom-v29-live`·`systemd`·`git push` 미실행).
+- **보완 수정 3건 코드 검토 결과 (추가 경계 결함 없음)**:
+  1. `Runner.request_stop` / `start_background` / `run_forever` (`v29live/runner.py:77, 1223-1231, 1248, 1272-1276`): `_stop_requested` 플래그로 `start()`/`start_background()` 중 조기 `SIGTERM`이 `_stop_event.clear()`에 덮어쓰이지 않고 즉시 안전 종료(`clean_shutdown=True`)됨을 확인.
+  2. `Runner.close_day` (`v29live/runner.py:837-863`): `apply_order_result` `LedgerError` → `halt()`, `save(code, None)` `sqlite3.Error` 시 `t.e.pending`·`t.e.slot`·`t.e.curve`·`t.day_open` 원상 복구 및 `(code, "save")` 스로틀 키 예약 + `notify=True` 경고 알림 발송(재시도 성공 시 두 스로틀 키 정리) 확인.
+  3. `Client.query` (`v29live/kiwoom_client.py:282-285`): `not isinstance(data, dict)` 시 `KiwoomError` 발생 및 정상 응답 시 `h or {}` 반환 가드 확인.
+- **추가된 회귀 테스트 ([`test_item88_regression.py`](file:///home/hatch/orca/workspaces/kiwoom-v29-live/guppy/v29live/tests/test_item88_regression.py), +4건 → 파일 총 27건)**:
+  1. `test_query_non_dict_json_raises_kiwoom_error_and_none_headers_safe` (list/str/int/None 응답 → `KiwoomError`, `headers=None` 정상 응답 → `{}` 반환)
+  2. `test_close_day_save_error_rolls_back_end_day_throttles_notifies_and_recovers` (`save()` `sqlite3.OperationalError` 시 상태 롤백·스로틀·`notify=True` 알림 후 15초 뒤 정상 마감·스로틀 키 정리)
+  3. `test_close_day_ledger_error_halts_symbol_safely` (`close_day` 중 `LedgerError` 발생 시 해당 종목 `halt` 전환 및 `end_day` 보류)
+  4. `test_early_request_stop_during_start_or_before_start_background_is_preserved` (`start()` 중 `request_stop()` 및 `_stop_requested=True` 상태 `start_background()` 시 스레드 미기동·`clean_shutdown=True` 즉시 종료)
+- **검증 결과**:
+  - Python 3.10 AST 전수 검사 (`v29live/**/*.py` 46개 파일): **`AST_OK count=46`**
+  - 전체 오프라인 `unittest` (`PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v`): **`Ran 367 tests in 399.580s — OK (skipped=1)`** (총 367건: 통과 366건, 실패 0건, 오류 0건, 건너뜀 1건 — `RealDataRepro.test_475050_fills_byte_identical`, 사유 `'V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀'`).
+
 
 
 

@@ -48,7 +48,7 @@ from v29live.broker import DONE, HALT, WAIT
 from v29live.kiwoom_client import Client, KiwoomError, OrderRejected
 from v29live.lock import SingleInstance
 from v29live.runner import KST, Runner
-from v29live.trader import Trader, make_cfg
+from v29live.trader import LedgerError, Trader, make_cfg
 
 from . import helpers as H
 from .fake_kiwoom import FAKE_ACCOUNT, FakeKiwoom
@@ -197,6 +197,32 @@ class TestKiwoomClientTokenRecovery(unittest.TestCase):
             c.orderable_cash()
         self.assertEqual(calls.count("au10001"), 2)
         self.assertEqual(calls.count("kt00001"), 2)
+
+    def test_query_non_dict_json_raises_kiwoom_error_and_none_headers_safe(self):
+        for bad_payload in (["not", "a", "dict"], "plain-text", 12345, None):
+            with self.subTest(payload=bad_payload):
+                def transport(url, body, headers, timeout, p=bad_payload):
+                    if headers.get("api-id") == "au10001":
+                        return {"return_code": 0, "token": "tok1", "expires_dt": "20991231000000"}, {}
+                    return p, {}
+
+                c = Client("mock", lambda: ("FAKE_KEY", "FAKE_SECRET"), transport=transport,
+                           sleep=lambda s: None, retries=2, call_gap=0)
+                with self.assertRaises(KiwoomError) as ctx:
+                    c.query("kt00001", {"qry_tp": "3"})
+                self.assertIn("응답 형식 오류", str(ctx.exception))
+
+        # headers 가 None 이고 return_code == "0" 이어도 (data, {}) 를 안전히 반환한다
+        def none_headers_transport(url, body, headers, timeout):
+            if headers.get("api-id") == "au10001":
+                return {"return_code": 0, "token": "tok1", "expires_dt": "20991231000000"}, {}
+            return {"return_code": 0, "100stk_ord_alow_amt": "500000"}, None
+
+        c_ok = Client("mock", lambda: ("FAKE_KEY", "FAKE_SECRET"), transport=none_headers_transport,
+                      sleep=lambda s: None, retries=2, call_gap=0)
+        data, hdrs = c_ok.query("kt00001", {"qry_tp": "3"})
+        self.assertEqual(data["return_code"], 0)
+        self.assertEqual(hdrs, {})
 
     def test_order_token_failure_raises_order_rejected_and_never_sends_or_halts(self):
         sent_apis = []
@@ -405,6 +431,92 @@ class TestRunnerCloseDayAndDbErrorDefense(unittest.TestCase):
                 r.stop()
                 r.store.close()
 
+    def test_close_day_save_error_rolls_back_end_day_throttles_notifies_and_recovers(self):
+        day = "2025-06-02"
+        bars = {"475050": _bars_for_day(day, count=10, start_m=541)}
+        fallback_sent = []
+        clock = H.Clock(datetime(2025, 6, 2, 15, 45, 0, tzinfo=KST))
+        with H.tmpdir() as d:
+            cfg = C.load(H.write_cfg(d, mode="mock",
+                                     risk={"daily_loss_limit_pct": 100.0, "watch_interval_s": 15,
+                                           "alert_fallback_webhook": "http://127.0.0.1:9/unused"}))
+            fake = FakeKiwoom(bars, clock, label="start")
+            client = Client("mock", lambda: ("FAKE_KEY", "FAKE_SECRET"), transport=fake,
+                            sleep=lambda s: None, clock=lambda: clock().timestamp(), call_gap=0)
+            r = Runner(cfg, client=client, now=clock, sleep=lambda s: None,
+                       fallback_transport=lambda url, payload: fallback_sent.append(payload))
+            try:
+                r.start()
+                t = r.traders["475050"]
+                t.begin_day(day, (540, 930))
+                t.last = 10050
+                t.e.slot = {"key": (10, 10000.0), "armed": True, "peak": 10150.0, "floor": 10115.0}
+                prev_curve_len = len(t.e.curve)
+
+                save_attempts = [0]
+                orig_save = r.save
+
+                def flaky_save(code, oid="keep"):
+                    save_attempts[0] += 1
+                    if save_attempts[0] == 1:
+                        raise sqlite3.OperationalError("database is locked")
+                    return orig_save(code, oid)
+
+                with patch.object(r, "save", side_effect=flaky_save):
+                    # 1) 첫 close_day 저장 실패 -> end_day 롤백, 스로틀 예약, notify=True 알림 적재
+                    r.close_day(day, throttle=True)
+                    self.assertEqual(save_attempts[0], 1)
+                    self.assertTrue(t.day_open)
+                    self.assertEqual(len(t.e.curve), prev_curve_len)
+                    self.assertIsNotNone(t.e.slot)
+                    self.assertIn(("475050", "save"), r._close_retry_at)
+                    r.alerts.flush(now=clock())
+                    self.assertTrue(any("장 마감 상태 저장 DB 오류" in p.get("msg", "") for p in fallback_sent))
+
+                    # 2) watch_interval_s 이내 재호출 -> 스로틀로 save 재호출 없음
+                    clock.set(clock() + timedelta(seconds=10))
+                    r.close_day(day, throttle=True)
+                    self.assertEqual(save_attempts[0], 1)
+
+                    # 3) 15초 경과 후 재호출 -> save 성공, day_open=False, curve 1회만 기록, 스로틀 키 정리
+                    clock.set(clock() + timedelta(seconds=5))
+                    r.close_day(day, throttle=True)
+                    self.assertEqual(save_attempts[0], 2)
+                    self.assertFalse(t.day_open)
+                    self.assertIsNone(t.e.slot)
+                    self.assertEqual(len(t.e.curve), prev_curve_len + 1)
+                    self.assertNotIn("475050", r._close_retry_at)
+                    self.assertNotIn(("475050", "save"), r._close_retry_at)
+            finally:
+                r.stop()
+                r.store.close()
+
+    def test_close_day_ledger_error_halts_symbol_safely(self):
+        day = "2025-06-02"
+        bars = {"475050": _bars_for_day(day, count=10, start_m=541)}
+        with H.tmpdir() as d:
+            r, fake, clock = H.make(d, bars, mode="mock", risk={"daily_loss_limit_pct": 100.0, "watch_interval_s": 15})
+            try:
+                r.start()
+                t = r.traders["475050"]
+                t.begin_day(day, (540, 930))
+                t.decide((548, 10000, 10020, 9990, 10000, 1000))
+                clock.set(datetime(2025, 6, 2, 15, 46, 0, tzinfo=KST))
+                oid, _ = r.broker.prepare("475050", t.e.pending, day, 548, clock(), 0, None)
+                r.save("475050", oid)
+
+                with patch.object(r.broker, "settle", return_value=(DONE, 1, 10000.0)), \
+                     patch.object(r, "apply_order_result", side_effect=LedgerError("체결 수량 불일치")):
+                    r.close_day(day, throttle=True)
+
+                self.assertIn("475050", r.halts())
+                self.assertIn("원장 오류: 체결 수량 불일치", r.halts()["475050"])
+                self.assertTrue(t.day_open)
+                self.assertEqual(len(t.e.curve), 0)
+            finally:
+                r.stop()
+                r.store.close()
+
     def test_consecutive_api_errors_db_lock_keeps_memory_pause_alerts_and_flushes(self):
         day = "2025-06-02"
         bars = {"475050": _bars_for_day(day, count=10, start_m=541)}
@@ -536,6 +648,40 @@ class TestMainRunForeverAndSigterm(unittest.TestCase):
                 with open(C.resolve_heartbeat_path(cfg), encoding="utf-8") as f:
                     hb = json.load(f)
                 self.assertTrue(hb["clean_shutdown"])
+            finally:
+                r.store.close()
+
+    def test_early_request_stop_during_start_or_before_start_background_is_preserved(self):
+        with H.tmpdir() as d:
+            cfg = C.load(H.write_cfg(d, mode="dryrun"))
+            r = Runner(cfg, sleep=lambda s: None)
+            try:
+                orig_start = r.start
+
+                def start_then_sigterm():
+                    orig_start()
+                    r.request_stop()
+
+                tick_called = [0]
+                with patch.object(r, "start", side_effect=start_then_sigterm), \
+                     patch.object(r, "tick_quotes", side_effect=lambda **kw: tick_called.__setitem__(0, tick_called[0] + 1)):
+                    r.run_forever()
+
+                self.assertTrue(r._stop_requested)
+                self.assertTrue(r._stop_event.is_set())
+                self.assertEqual(tick_called[0], 0)
+                self.assertIsNone(r._hb_thread)
+                self.assertIsNone(r._tg_thread)
+                with open(C.resolve_heartbeat_path(cfg), encoding="utf-8") as f:
+                    hb = json.load(f)
+                self.assertTrue(hb["clean_shutdown"])
+
+                # start_background() 단독 호출도 _stop_requested=True 이면 _stop_event 를 지우지 않고 즉시 반환
+                r.start_background(start_telegram=True, start_quotes=True)
+                self.assertTrue(r._stop_event.is_set())
+                self.assertIsNone(r._hb_thread)
+                self.assertIsNone(r._tg_thread)
+                self.assertIsNone(r._quote_thread)
             finally:
                 r.store.close()
 
