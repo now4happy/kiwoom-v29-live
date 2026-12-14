@@ -2002,3 +2002,54 @@ sudo -n -u kiwoom-v29 env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
 5. **유보 예수금 (`risk.min_cash_reserve_krw`) 확정**: 제안값 `500000`원을 실제 계좌 `100stk_ord_alow_amt` 확인 후 최종 확정(필요 시 조정).
 6. **2단계(토큰 경합 해결)**: v29 전용 실전 앱키/시크릿키 별도 발급 및 `/etc/kiwoom-v29-live/{appkey,secretkey}.txt` 교체 (현재 키는 매직스플릿과 동일 계좌 키 사본이라 동시 기동 시 토큰 경합 발생).
 7. **(3~4단계 별도 승인)** `dryrun` 시작 및 실전(`mode=real`, `real_confirm="REAL-ORDERS-ON"`, `quote_env`) 전환은 1·2단계 완료 후 별도 승인으로 진행.
+
+## item 83 — 별도 계좌 열쇠 적용 + 읽기 전용 확인 (1/2단계, 2026-12-14)
+
+- **기준 커밋 확인**: 원격 `main` fetch 후 `HEAD` = `bd612868b30352059c13a99e4d16ad4207b5bf5c` 일치 확인. 로컬 작업 브랜치 `item83-apply` 커밋(push 미실시, 독립 교차 검증 및 `main` push는 2/2단계 워커가 수행).
+- **금지사항 준수 확인**: 서비스 `start`/`restart`/`enable` 0회(`kiwoom-v29-live.service`, `kiwoom-v29-live-watchdog.service` 모두 `inactive`), dryrun 시작 0회(`/var/lib/kiwoom-v29-live` 빈 디렉터리 유지), 실전·모의 주문 및 취소 0건, `mode=real` 전환 없음, 매직스플릿 파일·키·DB 및 유닛 무변경, 비밀값·토큰·계좌번호·정확한 금액·주식 수·텔레그램 ID 원문 기록 및 출력 0건.
+
+### 1. 별도 계좌 열쇠 설치·백업 및 `/tmp/v29key` 정리
+
+- **상호 해시 대조(비밀값 미출력·미기록)**:
+  - 설치 전 `/tmp/v29key/appkey.txt`(43바이트) SHA-256 `feeef4048328eeaa6a394e24b89c6dfbc4bef3ff436475c810a961f552c3113e`, `/tmp/v29key/secretkey.txt`(43바이트) SHA-256 `51a5c7ad4e49945156ce62999315026b2ba2f1b48557cf28e0e034593347cbb6`.
+  - 기존 `/etc/kiwoom-v29-live/appkey.txt` SHA-256 `548de7a9d96202ac509a684bf897a01466266ae15d07472a5f34e48f947ad261`, `secretkey.txt` SHA-256 `d0902a2ad46df8ed79cdae0a98c78b71e8ea1afc34f505ece626bdbe84d9e036` (매직스플릿 `<기존 운영 계정 홈>/keys/` 및 `<기존 운영 계정 홈>/magicsplit/keys/`와 동일 해시였으며, 새 열쇠와 **모두 상이**함을 확인).
+- **백업**: 기존 `/etc/kiwoom-v29-live/{appkey.txt,secretkey.txt}`를 `/etc/kiwoom-v29-live/backup_item82/`(`root:root`, 디렉터리 `0700`, 파일 `0400`)로 백업하고 SHA-256 일치를 확인했다.
+- **설치 및 정리**: 새 열쇠를 `/etc/kiwoom-v29-live/{appkey.txt,secretkey.txt}`(`root:kiwoom-v29 0440`, 각 43바이트)로 설치해 SHA-256 일치 확인 후 `/tmp/v29key` 디렉터리를 삭제했다(`rm -rf /tmp/v29key`, 삭제 확인 완료).
+
+### 2. 읽기 전용 API 확인 (실전 엔드포인트, 토큰 1회 + 보유 + 주문가능 현금)
+
+- `kiwoom-v29` 권한으로 메모리 내에서만 허용 TR 화이트리스트(`au10001` 1회 제한, `kt00018`, `kt00001`)만 통과시키는 전송 래퍼로 실전 REST 엔드포인트(`https://api.kiwoom.com`)를 호출했다(주문·취소·토큰 폐기 호출 0건, 임시 토큰 파일 저장 0건).
+- **토큰 발급 (`au10001`)**: 1회 발급 성공 (`expires_dt` KST `2026-12-15T11:56:27+09:00`).
+- **보유 조회 (`kt00018`)**: `return_code=0`, `cont-yn=N`, `acnt_evlt_remn_indv_tot` `0`행 → **보유 0종목**(`475050` 포함 미보유).
+- **주문가능 현금 조회 (`kt00001`, `qry_tp="3"`)**: `return_code=0`, `cont-yn=N`, 예수금(`entr`)·주문가능현금(`100stk_ord_alow_amt`, `ord_alow_amt`)이 모두 비어 있음(미입금 상태, `> 0` 아님).
+- **비율 요약**: **보유 0종목 (보유 비중 0.0%), 현금 비중 0.0%** (보유 종목과 주문가능 현금이 모두 없는 미입금 빈 계좌 상태라 비중 산출 분모가 0임). 정확한 금액·수량·계좌번호·응답 원문은 저장·출력하지 않았다.
+
+### 3. `account_no`·`account_label` 및 `@magic324342Bot` 설정 반영
+
+- **`account_no`·`account_label`**: `/tmp/v29key` 키 파일(2개, 파일 내 메타 없음)과 키움 읽기 전용 API 응답(`au10001`, `kt00018`, `kt00001`) 모두에 계좌번호(`acnt_no` 등 8~10자리 계좌 식별자)가 포함되지 않아 확인할 수 없었다. 추측 없이 빈 값(`""`)으로 유지하고 아래 「Muse에게 묻는 질문」에 보고한다.
+- **`@magic324342Bot` `/start` 반영**: `/etc/kiwoom-v29-live/telegram_token.txt`를 메모리에서 읽어 Telegram `getUpdates`를 1회 호출(offset 미소비)한 결과, private 채팅 `/start` 메시지 1건(`is_bot=False`, `distinct_chats=1`, `distinct_users=1`)을 확인했다. 추출한 `chat.id`와 `from.id`를 `/etc/kiwoom-v29-live/config.json`의 `telegram.chat_id`와 `telegram.allowed_user_ids`(1명)에 원자적으로 저장했다(실제 ID 값 미출력·미기재).
+- **설정·권한 검증**: `/etc/kiwoom-v29-live/config.json` 권한 `root:kiwoom-v29 0640`, `mode=dryrun`, `real_confirm=""`, `quote_env=mock`, `risk.unknown_order_link=halt` 유지 확인. `kiwoom-v29` 권한 오프라인 로드 시 `Telegram.enabled=True`, `Telegram.poll_ok=True` 확인(메시지 발송 0회).
+
+### 4. `--check` 전후 경고 변화 및 `--watchdog-status` 점검
+
+- 점검 전 `v29live/__main__.py` `check()`가 설정 로드·엔진 계산·경고 출력만 수행하고 네트워크·키·DB를 열지 않음을 확인한 뒤 `kiwoom-v29` 권한으로 실행했다.
+
+```bash
+cd /opt/kiwoom-v29-live
+sudo -n -u kiwoom-v29 env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
+    python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --check
+```
+
+- **변경 전(item 82 기준)**: 종료 코드 `0`, `BLOCKED` 0건, `WARNING` **3건** (`risk.alert_fallback_webhook`, `텔레그램과 risk.alert_fallback_webhook`, `risk.watchdog_ping_url`).
+- **변경 후**: 종료 코드 `0`, `BLOCKED` 0건, `WARNING` **2건** (3건 → 2건, **1건 해소**):
+  - **해소됨**: `텔레그램과 risk.alert_fallback_webhook 이 모두 비어 있어 외부 사용자 알림 채널이 전혀 없습니다.`
+  - **남은 경고 2건**:
+    1. `risk.alert_fallback_webhook 이 비어 있습니다: 텔레그램 장애·프로세스 중단 시 외부 사용자 전달 경로가 없습니다.`
+    2. `risk.watchdog_ping_url 이 비어 있습니다: 감시견 자체가 멈추거나 서버가 꺼지면 외부에서 감지할 경로가 systemd 재시작과 매매 프로세스의 감시견 확인뿐입니다 (서버 전체 중단은 감지 못 함).`
+- `--watchdog-status` (`kiwoom-v29` 권한): 종료 코드 `0`, `process.state=NOT_STARTED`, `healthy=true`, `incidents=[]`, `db.open_orders=0`, `deploy_warnings` 2건(`watchdog_ping_url` 빈 값·대체 웹훅 미설정). 실행 뒤 `/var/lib/kiwoom-v29-live` 빈 디렉터리 유지.
+
+### 5. Muse에게 묻는 질문
+
+1. **별도 계좌 `account_no`·`account_label` 확인**: `/tmp/v29key` 키 파일과 키움 읽기 전용 API(`au10001`·`kt00018`·`kt00001`) 응답에서 계좌번호를 확인할 수 없었습니다. 이 별도 계좌의 10자리 `account_no`와 `account_label` 값을 확인·제공해 주시겠습니까?
+2. **계좌 입금 및 `risk.min_cash_reserve_krw` 확정**: 현재 새 별도 계좌는 보유 0종목·주문가능 현금 미입금 상태(현금 비중 0.0%)입니다. 시드 입금 후 전용 계좌 기준 `risk.min_cash_reserve_krw`를 `0`으로 둘지, 기존 제안값 `500000`을 조정할지 확인 부탁드립니다.
+3. **`quote_env` 전환 여부 (3단계 `dryrun` 시작 전)**: `/etc/kiwoom-v29-live/config.json`의 `quote_env`는 아직 `"mock"`입니다. 새 열쇠는 `api.kiwoom.com` 실전 API에서 정상 동작을 확인했으므로, 3단계 `dryrun` 시작 시 `quote_env="real"`로 전환해 진행할지 확인 부탁드립니다.
