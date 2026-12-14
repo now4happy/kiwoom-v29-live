@@ -2053,3 +2053,25 @@ sudo -n -u kiwoom-v29 env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
 1. **별도 계좌 `account_no`·`account_label` 확인**: `/tmp/v29key` 키 파일과 키움 읽기 전용 API(`au10001`·`kt00018`·`kt00001`) 응답에서 계좌번호를 확인할 수 없었습니다. 이 별도 계좌의 10자리 `account_no`와 `account_label` 값을 확인·제공해 주시겠습니까?
 2. **계좌 입금 및 `risk.min_cash_reserve_krw` 확정**: 현재 새 별도 계좌는 보유 0종목·주문가능 현금 미입금 상태(현금 비중 0.0%)입니다. 시드 입금 후 전용 계좌 기준 `risk.min_cash_reserve_krw`를 `0`으로 둘지, 기존 제안값 `500000`을 조정할지 확인 부탁드립니다.
 3. **`quote_env` 전환 여부 (3단계 `dryrun` 시작 전)**: `/etc/kiwoom-v29-live/config.json`의 `quote_env`는 아직 `"mock"`입니다. 새 열쇠는 `api.kiwoom.com` 실전 API에서 정상 동작을 확인했으므로, 3단계 `dryrun` 시작 시 `quote_env="real"`로 전환해 진행할지 확인 부탁드립니다.
+
+## item 84 — 입금 확인 및 `@magic324342Bot` 테스트 메시지 전송 (1/2단계, 2026-12-14)
+
+- **기준 커밋 확인**: 원격 `main` fetch 후 `FETCH_HEAD` = `5d8581bf30fb64f9f1ced2a9a4da37cdb9c9ee89` 일치 확인 및 `git reset --hard FETCH_HEAD` 적용. 로컬 작업 브랜치 `item84-check` 커밋(`git push` 미실시, 독립 교차 검증 및 `main` push는 2/2단계 워커가 수행).
+- **금지사항 준수 확인**: 서비스 `start`/`restart`/`enable` 0회(`kiwoom-v29-live.service`, `kiwoom-v29-live-watchdog.service` 모두 `inactive`), dryrun 시작 0회(`/var/lib/kiwoom-v29-live` 빈 디렉터리 유지), 실전·모의 주문 및 취소 0건, `mode=real` 전환 없음, 매직스플릿 파일·키·DB 및 시스템 파일(`/opt/kiwoom-v29-live`, `/etc/kiwoom-v29-live`, `/etc/systemd/system`) 무변경, 비밀값·토큰·계좌번호·정확한 원화 금액·텔레그램 `chat_id`·봇 URL 원문 출력 및 기록 0건.
+
+### 1. 읽기 전용 입금 확인 (실전 엔드포인트, 토큰 1회 + 주문가능 현금 1회)
+
+- `kiwoom-v29` 권한으로 `/etc/kiwoom-v29-live/{appkey.txt,secretkey.txt}`를 메모리에서만 읽어 `https://api.kiwoom.com`에 허용 화이트리스트(`au10001` 1회 + `kt00001` `qry_tp="3"` 1회만 허용, 보유·주문·취소·토큰 폐기 차단, `retries=1`)로 호출했다.
+- **토큰 발급 (`au10001`)**: 1회 발급 성공 (`expires_dt` KST `2026-12-15T11:56:27+09:00`).
+- **주문가능 현금 조회 (`kt00001`, `qry_tp="3"`)**: `return_code=0`, `cont-yn=N`.
+- **시드 `1,000,000`원 대비 비율**: **`100stk_ord_alow_amt` `110.0%` (`> 0`, 입금 확인 완료)** (`ord_alow_amt`·`entr` 모두 `110.0%`, 정확한 원화 금액 숫자는 미출력·미기재).
+
+### 2. `@magic324342Bot` 테스트 메시지 1건 전송
+
+- `kiwoom-v29` 권한으로 `/etc/kiwoom-v29-live/telegram_token.txt`와 `/etc/kiwoom-v29-live/config.json`의 `telegram.chat_id`를 메모리에서만 읽어 `Telegram.send_verified` (`sendMessage` 1회 제한 래퍼)를 1회 호출했다.
+- 전송 문구: `"키움 v29 테스트 메시지입니다. 알림 연결 확인."`
+- 응답 검증: **`ok=True`**, `result.message_id` 존재 확인 (**`message_id=50`**), 오류 없음(`chat_id`·토큰·봇 URL 원문 미출력·미기재).
+
+### 3. Muse에게 묻는 질문
+
+- 없음 (이번 item 84 수행 중 차단 사항 없음. 단, item 83에서 이월된 `account_no`·`account_label`, `risk.min_cash_reserve_krw` 확정, `quote_env` 전환 여부 및 외부 웹훅·ping 설정은 기존 확인 항목으로 유지).
