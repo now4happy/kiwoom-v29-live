@@ -1799,3 +1799,67 @@ sudo rm -r /opt/kiwoom-v29-live
 
 - 실제 외부 경보의 사람 수신, 운영 systemd 실제 시작·`Restart=`·`RestartPreventExitStatus=2 3`·`WatchdogSec`·`OnFailure`·`ProtectSystem=full`·
   감시견 락 경합, 실제 키움 주문 수명주기(모의·실전): 여전히 **미검증**.
+
+## item 79 — 권한 분리 적용·점검 (2026-12-14 KST, 1/2단계: 적용과 기록)
+
+기준 커밋 `5212d5c881a6f784cd14297af88705686e3cbd55` (item 78 최종, 코드·템플릿 기준 `6af867017cd75a1fa1af5cc72ad3214390c23865`).
+적용 결과: **APPLIED** (항목 1~5 모두 적용 완료, 권한 차단 없음). 독립 교차 검증 및 `main` push 는 2/2단계 워커가 수행한다.
+
+- **준수 확인**: 서비스 `start`/`restart`/`enable --now` 0회, dryrun 시작 0회, 실전 주문 0건, `mode=real` 전환 없음, 기존 키 재발급·폐기 없음, 키 값·토큰·계좌번호 열람 및 기록 0건, 매직스플릿 파일·키·DB·유닛 무변경, `git push` 미실시(`item79-privsep` 로컬 커밋만).
+
+### 1. 배포 코드 잠금 (`/opt/kiwoom-v29-live`)
+
+- `sudo -n chown -R root:root /opt/kiwoom-v29-live` 및 `sudo -n chmod -R go-w,a+rX /opt/kiwoom-v29-live` 적용.
+- 디렉터리 `root:root 0755`, 코드 파일 `root:root 0644`.
+- 권한 시험: `kiwoom-v29` 는 `engine_v29.py` 읽기(`test -r`) 성공, `/opt/kiwoom-v29-live` 및 `engine_v29.py` 쓰기(`test -w`) 모두 거부됨(item 78 V2 해소).
+
+### 2. 전용 서비스 사용자 (`kiwoom-v29`)
+
+- `sudo -n useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment "kiwoom-v29-live dedicated service user" kiwoom-v29`
+- 확인: `uid=997(kiwoom-v29) gid=997(kiwoom-v29) groups=997(kiwoom-v29)`, 로그인 셸 `/usr/sbin/nologin`, 홈 `/nonexistent`, `sudo`/운영 그룹 미소속.
+
+### 3. 전용 쓰기 경로 분리 및 설정·유닛 일치화
+
+- `/var/lib/kiwoom-v29-live` 생성: `kiwoom-v29:kiwoom-v29 0750` (전용 서비스 사용자와 root 외 접근·쓰기 불가).
+- 설정(`/etc/kiwoom-v29-live/config.json`) 쓰기 경로:
+  - `db_path`: `/var/lib/kiwoom-v29-live/v29live.db`
+  - `lock_path`: `/var/lib/kiwoom-v29-live/v29live.lock`
+  - `log_path`: `/var/lib/kiwoom-v29-live/v29live.log`
+  - `heartbeat_path`: `/var/lib/kiwoom-v29-live/v29live.heartbeat.json`
+- `/etc/systemd/system/kiwoom-v29-live.service`, `kiwoom-v29-live-watchdog.service`, `kiwoom-v29-live-alert@.service` 3개 유닛 모두 일치화:
+  - `User=kiwoom-v29`, `Group=kiwoom-v29`, `WorkingDirectory=/opt/kiwoom-v29-live`, `Environment=PYTHONDONTWRITEBYTECODE=1`
+  - `StateDirectory=kiwoom-v29-live`, `StateDirectoryMode=0750`, `ReadWritePaths=/var/lib/kiwoom-v29-live` (`alert@.service` 포함)
+  - `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, `PrivateTmp=true`
+
+### 4. 키·설정 읽기 제한 및 매직스플릿 분리
+
+- 기존 키 파일(`<기존 운영 계정 홈>/keys/<…>_appkey.txt`·`_secretkey.txt`, 매직스플릿 `keys/` 와 inode 별개)은 내용을 읽거나 출력하지 않고 `install -o root -g kiwoom-v29 -m 0440` 로 `/etc/kiwoom-v29-live/appkey.txt`·`secretkey.txt` 에 복사했다(각 43바이트, item 78 V5 의 `KIWOOM_APPKEY_FILE`·`KIWOOM_SECRETKEY_FILE` 경로와 일치).
+- `/etc/kiwoom-v29-live/config.json` 은 `kiwoom.appkey_file`·`secretkey_file` 만 위 `/etc/kiwoom-v29-live/*.txt` 경로로 갱신했고, `mode=dryrun`, `real_confirm=""`, `quote_env=mock`, `account_no=""`, `risk.unknown_order_link=halt`, `risk.allow_real_without_fallback_webhook=false`, `symbols=['475050']` 를 유지했다.
+- 권한: `/etc/kiwoom-v29-live` `root:kiwoom-v29 0750`, `config.json` `root:kiwoom-v29 0640`, `appkey.txt`·`secretkey.txt` `root:kiwoom-v29 0440`.
+- 격리 확인:
+  - `kiwoom-v29`: `config.json`·`appkey.txt`·`secretkey.txt` 읽기 가능·쓰기 불가, `/var/lib/kiwoom-v29-live` 쓰기 가능, 기존 운영 계정 홈 및 매직스플릿 경로 접근 거부됨.
+  - 비특권 기존 운영 계정: `/etc/kiwoom-v29-live/config.json`·`appkey.txt` 읽기 거부, `/var/lib/kiwoom-v29-live` 목록 조회 거부됨.
+- 매직스플릿 무변경 확인: 매직스플릿 디렉터리·`keys/`·`data/` 및 기존 `keys/` 의 소유자·권한·mtime 변함없음, `magicsplit-telegram.service` `active (running)` 유지, 실행 중 서비스 39개·타이머 24개 유지.
+
+### 5. 재대조 및 읽기 전용 `--check`
+
+- **배포본 해시 재대조** (`/opt/kiwoom-v29-live`):
+  - `sudo -n git -C /opt/kiwoom-v29-live rev-parse HEAD` → `6af867017cd75a1fa1af5cc72ad3214390c23865`
+  - `sudo -n git -C /opt/kiwoom-v29-live status --porcelain --ignored` → 출력 없음
+  - `sudo -n git -C /opt/kiwoom-v29-live merge-base --is-ancestor 6a1ef2b40508cab04792310d0531da126263f355 HEAD` → `ancestor-ok`
+  - `DEPLOY.md` 1.2 표 22개 `sha256sum -c` → 22개 모두 `OK` (종료 코드 `0`)
+- **systemd 유닛 재대조**:
+  - `sudo -n systemctl daemon-reload` 뒤 `sudo -n systemd-analyze verify` → kiwoom 유닛 경고·오류 없음.
+  - `systemctl show` 확인: 3개 유닛 모두 `User=kiwoom-v29`, `Group=kiwoom-v29`, `WorkingDirectory=/opt/kiwoom-v29-live`, `ProtectSystem=strict`, `ProtectHome=yes`, `StateDirectory=kiwoom-v29-live`, `StateDirectoryMode=0750`, `ReadWritePaths=/var/lib/kiwoom-v29-live`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `NeedDaemonReload=no`.
+  - `ExecStart`: 매매 `-m v29live --config /etc/kiwoom-v29-live/config.json`, 감시견 `-m v29live.watchdog --config /etc/kiwoom-v29-live/config.json`, 알림 `-m v29live.watchdog --config /etc/kiwoom-v29-live/config.json --notify-unit-failure %i`.
+  - 상태: `kiwoom-v29-live.service`·`kiwoom-v29-live-watchdog.service` 모두 `LoadState=loaded ActiveState=inactive SubState=dead UnitFileState=disabled`, `kiwoom-v29-live-alert@.service` `static`. `systemctl list-units --all 'kiwoom*'` 0건, 실행 프로세스 0건.
+- **`kiwoom-v29` 권한 읽기 전용 점검**:
+  - `(cd /opt/kiwoom-v29-live && sudo -n -u kiwoom-v29 env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --check)` → 종료 코드 `0`, BLOCKED 없음, `mode=dryrun quote_env=mock db=/var/lib/kiwoom-v29-live/v29live.db heartbeat=/var/lib/kiwoom-v29-live/v29live.heartbeat.json`, `475050 seed=1,000,000 core_ratio=19.00% 코어=600,000 현금=400,000 1층=114,000 f_lock=False`, WARNING 4줄(웹훅·대체로그·텔레그램·ping 미설정).
+  - `(cd /opt/kiwoom-v29-live && sudo -n -u kiwoom-v29 env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --watchdog-status)` → 종료 코드 `0`, `process.state=NOT_STARTED`, `healthy=true`, `incidents=[]`, `deploy_warnings` 2줄.
+  - 점검 뒤 `/var/lib/kiwoom-v29-live` 여전히 비어 있음(DB·락·로그·heartbeat 미생성), `/opt/kiwoom-v29-live` `git status --porcelain --ignored` 출력 없음.
+
+### 남은 확인·미검증 (item 78 유지분)
+
+- **해소됨**: item 78 V2(배포 코드 `root` 소유 잠금), V5(유닛 `KIWOOM_APPKEY_FILE`·`KIWOOM_SECRETKEY_FILE` 경로 파일 실재).
+- **유지(시작 전 결정·확인 필요)**: item 78 V3(`quote_env=mock` + 실전 앱키 조합), V4(매직스플릿과 같은 앱키 공유 시 토큰 경합 위험), 빈 설정(`account_no`, 대체 웹훅, `watchdog_ping_url`, v29 전용 텔레그램 봇, `exclude_symbols`, `min_cash_reserve_krw`).
+- **미검증 유지**: 실제 외부 경보 사람 수신, 운영 systemd 실제 기동 동작(`ProtectSystem=strict`·`ProtectHome=true`·`StateDirectoryMode=0750`·`Restart=`·`WatchdogSec`·`OnFailure`·락 경합), 실제 키움 주문 수명주기(모의·실전).
