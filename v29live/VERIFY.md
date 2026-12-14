@@ -2075,3 +2075,83 @@ sudo -n -u kiwoom-v29 env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
 ### 3. Muse에게 묻는 질문
 
 - 없음 (이번 item 84 수행 중 차단 사항 없음. 단, item 83에서 이월된 `account_no`·`account_label`, `risk.min_cash_reserve_krw` 확정, `quote_env` 전환 여부 및 외부 웹훅·ping 설정은 기존 확인 항목으로 유지).
+
+## item 85 — dryrun 시작·상태·텔레그램·주문 0건 확인 (1/2단계, 2026-12-14)
+
+- **기준 커밋 동기화**: SSH 배포키로 원격 `main` fetch 후 `FETCH_HEAD` = `fa7b28e6089b01b9cd27a0c8ef83f9c7958bed59` 일치 확인(로컬 브랜치 `kiwoom-v29-dryrun-start`, `HEAD` = `fa7b28e6089b01b9cd27a0c8ef83f9c7958bed59`). `git push` 미실시(2단계 교차 검증 워커 수행).
+- **금지사항·보안 준수 확인**: 실전 주문 0건, 모의 주문 0건, 주문/취소 API 호출 0회, `mode=real` 전환 없음, 비밀값(앱키·시크릿·봇토큰)·계좌번호·원시 `chat_id`·실계좌 원화 잔고/금액 출력 및 기록 0건, 매직스플릿(`magicsplit-telegram.service` `active` 유지, 파일·키·DB) 무변경·무간섭.
+
+### 1. 배포 상태 및 `/etc/kiwoom-v29-live/config.json` 재확인·반영
+
+- **코드·유닛 대조**:
+  - `/opt/kiwoom-v29-live`는 커밋 `6af867017cd75a1fa1af5cc72ad3214390c23865`를 유지했으며, `v29live/*.py`(18개) 및 `v29live/config.example.json`의 SHA-256이 `fa7b28e6089b01b9cd27a0c8ef83f9c7958bed59`와 전수 일치함을 `sha256sum -c`로 확인했다(`v29live/engine_v29.py` SHA-256 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`).
+  - `/etc/systemd/system/kiwoom-v29-live.service`(`f5c3da38e462365b5f80fd2e23d6d517673b52ed53f884d3cce29b2f9d994d5f`), `kiwoom-v29-live-watchdog.service`(`6536ed51e19e16b413eb582b4a2b6f490fde8d0f3cde451eb9d2636f788c8552`), `kiwoom-v29-live-alert@.service`(`44f7a509e380e459a60f099cccb9413838ca220f492ab68fd60d56e7cb11a987`)는 `fa7b28e6`의 `v29live/systemd/*`와 1:1 일치(`diff -u` 출력 없음, SHA-256 동일)함을 확인했다.
+- **설정 백업 및 수정**:
+  - 수정 전 백업: `/etc/kiwoom-v29-live/backup_item85/config.json.pre_item85` (`0400`, SHA-256 `0ee3b484ed394574bd56ddd189e52b0da4d64d67fec63ab38ee60823f98c174b`).
+  - 수정 후 설정: `/etc/kiwoom-v29-live/config.json` (`root:kiwoom-v29 0640` 유지, SHA-256 `8538575c66350fb61c5b08aa8554c19cbdd8f93d45bb722ed93bca26277bab2d`).
+  - 반영 항목 확인:
+    - `mode = "dryrun"`, `real_confirm = ""` (비활성), `risk.unknown_order_link = "halt"` 유지.
+    - `quote_env`: `"mock"` → **`"real"`** 로 변경(별도 계좌 키라 매직스플릿 토큰 경합 없음).
+    - `risk.min_cash_reserve_krw`: **`500000`** 확정 반영(item 82 제안값 유지). 참고: `dryrun`에서는 `self.broker is None`이므로 가상 장부(`1,000,000`원 시드)만 사용하며 제약을 받지 않지만, 향후 `mode=real` 전환 시 item 84 기준 약 `110.0%` 입금 상태에서 `500000`을 유보하면 실전 매수 가용 여력이 약 `60%` 수준으로 제한되므로 실전 전환 전 입금/유보액 조율 여부를 함께 검토해야 한다.
+    - `account_no = ""`, `account_label = ""`: 별도 계좌 키·API에서 확인할 수 없어 빈 값 유지(`dryrun` 시작 차단 없음 확인, `mode=real` 전환 전 Muse 확인 필요로 이월).
+
+### 2. `--check` 점검 (`kiwoom-v29` 권한)
+
+```bash
+cd /opt/kiwoom-v29-live
+sudo -n -u kiwoom-v29 env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
+    python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --check
+```
+
+- **종료 코드**: **`0`** (`BLOCKED` 0건).
+- **출력 요약**: `mode=dryrun quote_env=real db=/var/lib/kiwoom-v29-live/v29live.db heartbeat=/var/lib/kiwoom-v29-live/v29live.heartbeat.json`, `475050 seed=1,000,000 core_ratio=19.00% 코어=600,000 현금=400,000 1층=114,000 f_lock=False`.
+- **경고(`WARNING`) 2건**:
+  1. `risk.alert_fallback_webhook` 빈 값 (대체 외부 웹훅 경로 없음).
+  2. `risk.watchdog_ping_url` 빈 값 (외부 dead-man ping 경로 없음).
+
+### 3. 서비스·감시견 enable/start 및 기동 상태 확인 (`DEPLOY_CHECKLIST.md` D3 순서 준수)
+
+```bash
+sudo -n systemctl enable kiwoom-v29-live-watchdog.service kiwoom-v29-live.service
+sudo -n systemctl start kiwoom-v29-live-watchdog.service
+# --watchdog-status 로 NOT_STARTED, healthy=true, watchdog_self.seq=1 확인(종료 0) 후:
+sudo -n systemctl start kiwoom-v29-live.service
+```
+
+- **`systemctl status`** (두 유닛 모두 `enabled` / `active (running)`):
+  - `kiwoom-v29-live-watchdog.service`: `Loaded: enabled`, `Active: active (running)` (`Main PID: 739621`, 시작 `2026-12-14 06:35:02 UTC` / `15:35:02 KST`).
+  - `kiwoom-v29-live.service`: `Loaded: enabled`, `Active: active (running)` (`Main PID: 739710`, 시작 `2026-12-14 06:35:11 UTC` / `15:35:11 KST`).
+- **`--watchdog-status` (`kiwoom-v29` 권한, 종료 코드 `0`)**:
+  - 시작 전: `process.state="NOT_STARTED"`, `healthy=true`, `incidents=[]`, `watchdog_self.seq=1`.
+  - 시작 직후 (`15:35:17+09:00`): `process.state="RUNNING"`, `pid=739710`, `healthy=true`, `incidents=[]`, `db.open_orders=0`, `db.readable=true`, `halts={}`, `watchdog_self.seq=2`.
+  - 1분 경과 재점검 (`15:35:58+09:00`): `process.state="RUNNING"`, `healthy=true`, `incidents=[]`, `db.pending_alerts=0`, `watchdog_self.seq=6`, `active_alerts=[]`.
+- **`journalctl` 및 `heartbeat`**:
+  - `v29live.heartbeat.json`(`15:36:14+09:00`, `seq=14`): `phase="running"`, `watcher.alive=true`(`seq=71`), `quote_loop.errors=0`(`seq=50`, `last_ok_at=2026-12-14T15:36:05+09:00`), `alerts.alive=true`(`consecutive_failures=0`, `pending_count=0`), `telegram_poll.alive=true`(`last_error=null`), `open_orders=0`, `halts={}`.
+  - `journalctl`에 `409 Conflict`·예외·재시작 오류 없음.
+
+### 4. `@magic324342Bot` 텔레그램 메뉴 및 시작 알림 확인 (`getUpdates` 미호출)
+
+- **봇/명령어 API 읽기 전용 확인** (`getUpdates` 호출 없이 `getMe`·`getMyCommands`만 호출):
+  - `getMe`: `ok=True`, `is_bot=True`, `username="magic324342Bot"`.
+  - `getMyCommands`: `ok=True`, `result=[]` (`v29live/telegram_bot.py`는 `/` 슬래시 명령어 목록 등록 대신 메시지 `ReplyKeyboardMarkup` 2x2 고정 키보드 `🔫 스나이퍼 레이더` | `🔄 잔고 동기화` / `⚙️ 전술 제어반` | `🚀 시스템 업데이트`를 사용).
+- **시작 알림 및 메뉴 응답 확인 (DB `alerts`·`kv`·`v29live.log`)**:
+  - `v29live.db` `alerts` 1번 행: `created_at="2026-12-14T15:35:11+09:00"`, `msg="v29 시작 (dryrun)\n상태: 정상"`, `status="SENT"`, `attempts=1`, `message_id="52"`, `keyboard=1` (고정 2x2 키보드 포함 전송 성공).
+  - `alerts` 전체 5건(`message_id=52, 56, 57, 58, 59`) 모두 `status="SENT"`, `attempts=1`, `last_error=None`; `kv.alert_stats` 기준 `total_failures=0`, `consecutive_failures=0`.
+  - `v29live.log` (`06:35:20~21 UTC` = `15:35:20~21 KST`)에 `[TG] 메뉴를 아래 고정 키보드에 띄웠습니다.` 3회 기록 및 `kv.tg_offset` 갱신(양수 저장)으로 상주 폴링(`telegram_poll.alive=True`)과 메뉴 송신 정상 동작을 확인했다.
+
+### 5. 장중/장후 판단 로그 및 주문 전송 0건 근거
+
+- **시각 및 장 상태**: 기동 시각 `15:35:11 KST`는 정규장(`09:00~15:30`) 마감 직후이나 `v29.AUCTION_LAG=10` 및 `Runner.window`(`08:58~15:50 KST`) 내 마감 구간이므로 시세 폴링 루프가 즉시 가동됐다.
+- **실전 시세(`quote_env=real`) 및 판단 로그**:
+  - `15:35:20 KST`: `토큰 발급 (real, 만료 KST 2026-12-15T11:56:27+09:00)` 성공.
+  - `15:35:22 KST`: `분봉 시각 표기 판정: start (첫 봉 09:00)` (`kv.bar_label="start"`).
+  - `engine_state` (`475050`): 당일 1분봉 `364`개(`bars=364`, `last_m=931`)를 처리했고, `v29live.log`에 가상 장부 판정 로그 `체결(가정) 475050` 4건(`매수 14주 @7,835`, `매도 14주 @7,995`, `매수 14주 @8,050`, `매도 14주 @8,135`)을 기록했다. 이어 `15:36:05 KST` 주기 폴링까지 오류 `0`으로 유지됐다.
+- **주문 전송 0건 근거**:
+  - 코드 구조(`v29live/runner.py:59-61`): `mode=="dryrun"`에서는 `self.broker = None`이므로 주문/취소 TR(`kt10000`/`kt10001`/`kt10003`) 호출 경로가 생성되지 않는다.
+  - DB 확인 (`file:/var/lib/kiwoom-v29-live/v29live.db?mode=ro`): `SELECT COUNT(*) FROM orders` = **`0`**, `kv.link:475050` = `null`, `heartbeat.open_orders` = **`0`**, `halts` = `{}`.
+  - 대체 로그 파일(`/var/lib/kiwoom-v29-live/v29live.fallback.jsonl`): 미생성(대체 경보 발송 0건).
+
+### 6. Muse에게 묻는 질문
+
+1. **별도 계좌 `account_no`·`account_label` 입력 확인**: 현재 `/etc/kiwoom-v29-live/config.json`의 `account_no`·`account_label`은 빈 값(`""`)입니다(`dryrun`은 통과하나 `mode=real` 전환 시 필수). 이 별도 계좌의 10자리 `account_no`와 `account_label` 값을 확인·제공해 주시겠습니까?
+2. **`mode=real` 전환 전 유보금(`500000`) 및 외부 경보 설정**: `risk.min_cash_reserve_krw=500000`을 확정 반영했으나, item 84 입금 비율(`110.0%`) 기준으로 `mode=real` 전환 시 실전 매수 가용 여력이 약 `60%` 수준으로 제한될 수 있습니다. 실전 전환 시 유보금을 유지할지(또는 입금/조정할지)와 `--check` 경고 2건(`risk.alert_fallback_webhook`, `risk.watchdog_ping_url`) 입력 일정을 확인 부탁드립니다.
