@@ -1,7 +1,7 @@
 """텔레그램 알림 + 메뉴(원작자 tg_ui_plugin.py 구조를 따른 승인 시안) + 숫자 입력 설정.
 
 메뉴 (원작자 파일은 로컬에서 찾지 못해 지시문 시안대로 만듦 — REPORT '미확인')
-- 하단 고정 2x2 키보드: 🔫 스나이퍼 레이더 | 🔄 잔고 동기화 / ⚙️ 전술 제어반 | 🚀 시스템 업데이트
+- 하단 고정 2x2 키보드: 🔫 스나이퍼 레이더 | 🔄 잔고 동기화 / ⚙️ 전술 제어반 | ➕ 종목 추가
 - ⚙️ 전술 제어반 인라인 버튼: 🔴 매매 OFF 전환 또는 🟢 매매 ON 전환(현재 상태에 따라 하나),
   💵 기준 시드머니(원) 설정, 📊 코어 비율 설정, ➕ 종목 추가, 📋 종목 목록
 - 바벨모드·모드 전환(복리/단리/바벨)·바벨 관제보드 없음. F 알림 없음.
@@ -13,7 +13,7 @@
 - 범위 검증(시드 최소 500,000원, 코어비율 5~40%) -> ✅ 적용 확인 버튼(1회용, 만료) -> 설정 완료 메시지(이전 값/바뀐 값).
 - update_id 는 DB 에 저장한 offset 이후 것만 처리(재시작해도 재적용 없음). 변경은 settings_log 에 남긴다.
 - getUpdates 409(같은 토큰을 다른 봇이 사용)면 메뉴 수신을 끈다. 전용 봇 토큰이 필요하다.
-- 🚀 시스템 업데이트는 코드 실행·배포를 하지 않는다. 버전·상태만 보여 준다.
+- /system · /info (및 구 키보드 텍스트)는 코드 실행·배포를 하지 않고 버전·상태만 보여 준다.
 """
 import json
 import re
@@ -25,8 +25,9 @@ from . import config as C
 
 API = "https://api.telegram.org/bot%s/%s"
 FIELDS = {"seed": "기준 시드머니", "core_ratio": "코어 비율"}
-KB_RADAR, KB_SYNC, KB_PANEL, KB_UPDATE = "🔫 스나이퍼 레이더", "🔄 잔고 동기화", "⚙️ 전술 제어반", "🚀 시스템 업데이트"
-REPLY_KEYBOARD = {"keyboard": [[{"text": KB_RADAR}, {"text": KB_SYNC}], [{"text": KB_PANEL}, {"text": KB_UPDATE}]],
+KB_RADAR, KB_SYNC, KB_PANEL, KB_ADD = "🔫 스나이퍼 레이더", "🔄 잔고 동기화", "⚙️ 전술 제어반", "➕ 종목 추가"
+KB_UPDATE = "🚀 시스템 업데이트"  # 구 키보드 호환 텍스트 커맨드용
+REPLY_KEYBOARD = {"keyboard": [[{"text": KB_RADAR}, {"text": KB_SYNC}], [{"text": KB_PANEL}, {"text": KB_ADD}]],
                   "resize_keyboard": True, "is_persistent": True}
 
 
@@ -57,6 +58,17 @@ def parse_new_symbol(text):
             or p[3] not in ("KOSPI", "KOSDAQ"):
         return None
     return {"code": p[0], "seed": int(p[1]), "etf": p[2] == "ETF", "market": p[3]}
+
+
+def parse_add_input(text):
+    """'069500'(6자리 종목번호) 또는 '069500 1000000 ETF KOSPI' -> dict. 형식이 다르면 None"""
+    t = text.strip().upper()
+    if C.CODE_RE.fullmatch(t):
+        return {"mode": "code", "code": t}
+    spec = parse_new_symbol(text)
+    if spec is not None:
+        return {"mode": "full", "spec": spec}
+    return None
 
 
 def verify_tg_response(res):
@@ -231,24 +243,54 @@ class Telegram:
             if len(codes) == 1:
                 self.ask(chat, user, codes[0], field)
             else:
+                label_fn = getattr(h, "symbol_label", lambda c: c)
                 self.send("어느 종목의 %s 를 바꿀까요?" % FIELDS[field],
-                          inline=[[{"text": "%s %s" % ("💵" if field == "seed" else "📊", c),
-                                    "callback_data": "set:%s:%s" % (c, field)}] for c in codes])
+                          inline=[[{"text": "%s %s (%s)" % (
+                              "💵" if field == "seed" else "📊",
+                              label_fn(c),
+                              fmt_value(field, h.current(c, field)),
+                          ), "callback_data": "set:%s:%s" % (c, field)}] for c in codes])
         elif data.startswith("set:"):
             _, code, field = (data.split(":") + ["", ""])[:3]
             if code not in h.symbols() or field not in FIELDS:
                 return self.send("알 수 없는 버튼입니다.")
             self.ask(chat, user, code, field)
         elif data == "add":
-            self._wait(chat, user, "*", "add")
-            self.send("➕ 종목 추가: 5분 이내에 한 줄로 입력하세요.\n형식: 종목코드 시드 ETF|주식 KOSPI|KOSDAQ\n"
-                      "예: 069500 1000000 ETF KOSPI\n추가한 종목은 설정 파일에 저장되고 다음 재시작 때 매매를 시작합니다.")
+            self._prompt_add_symbol(chat, user)
         elif data == "list":
             self.send(h.symbol_list())
         elif data.startswith("ok:") or data.startswith("no:"):
             self.on_confirm(data[:2], data[3:], chat, user, uid)
         else:
             self.send("알 수 없는 버튼입니다.")
+
+    def _prompt_add_symbol(self, chat, user):
+        self._wait(chat, user, "*", "add")
+        self.send("➕ 종목 추가: 5분 이내에 6자리 종목번호를 입력하세요.\n"
+                  "예: 069500\n"
+                  "(상세 입력도 가능: 종목코드 시드 ETF|주식 KOSPI|KOSDAQ)\n"
+                  "취소: /cancel")
+
+    @staticmethod
+    def _format_add_confirm(code, spec, lookup, is_excluded):
+        lines = []
+        if is_excluded:
+            lines.append("⚠️ 매직스플릿 종목입니다. 그래도 추가할까요?")
+        else:
+            lines.append("확인: 아래 종목을 매매 목록에 추가할까요?")
+        if lookup.get("ok"):
+            name = lookup.get("name") or code
+            name_part = (" " + name) if name != code else ""
+            px = lookup.get("price")
+            px_txt = fmt_won(px) if px is not None else "조회 불가"
+            lines.append("종목: %s%s · 현재가 %s" % (code, name_part, px_txt))
+        else:
+            err_txt = lookup.get("error") or "시세 조회 실패"
+            lines.append("종목: %s · ⚠️ 시세 조회 실패 (%s)" % (code, err_txt))
+        lines.append("설정: 시드 %s · %s · %s · 코어 비율 19%%" % (
+            fmt_won(spec["seed"]), "ETF" if spec["etf"] else "주식", spec["market"]))
+        lines.append("확인 후 설정에 저장되며 다음 재시작 때 매매를 시작합니다. 시드는 종목별로 바꿀 수 있습니다.")
+        return "\n".join(lines)
 
     def ask(self, chat, user, code, field):
         self._wait(chat, user, code, field)
@@ -268,7 +310,9 @@ class Telegram:
             return self.send(h.balance())
         if t == KB_PANEL:
             return self.send_panel()
-        if t == KB_UPDATE:
+        if t == KB_ADD:
+            return self._prompt_add_symbol(chat, user)
+        if t in (KB_UPDATE, "/system", "/info"):
             return self.send(h.system_info())
         if t == "/cancel":
             with self.s._lock:
@@ -287,22 +331,45 @@ class Telegram:
                 self.s.con.execute("delete from tg_wait where chat=? and user=?", (chat, str(user)))
             return self.send("5분이 지나 입력을 받지 않았습니다. 버튼을 다시 누르세요.")
         if field == "add":
-            spec = parse_new_symbol(t)
-            if spec is None:
-                return self.send("형식이 다릅니다. 예: 069500 1000000 ETF KOSPI (아직 대기 중)")
-            try:
-                C.validate_seed(spec["seed"])
-            except C.ConfigError as e:
-                return self.send("범위 밖: %s. 다시 입력하세요." % e)
+            parsed = parse_add_input(t)
+            if parsed is None:
+                return self.send("형식이 다릅니다. 6자리 종목번호를 입력하세요 (예: 069500).\n"
+                                 "아직 대기 중입니다. 취소: /cancel")
+            if parsed["mode"] == "full":
+                spec = dict(parsed["spec"])
+                try:
+                    C.validate_seed(spec["seed"])
+                except C.ConfigError as e:
+                    return self.send("범위 밖: %s. 다시 입력하세요." % e)
+            else:
+                spec = {
+                    "code": parsed["code"],
+                    "seed": C.DEFAULT_ADD_SEED,
+                    "etf": False,
+                    "market": "KOSPI",
+                }
+            code = spec["code"]
             err = h.check_new_symbol(spec)
             if err:
                 with self.s._lock:
                     self.s.con.execute("delete from tg_wait where chat=? and user=?", (chat, str(user)))
                 return self.send("추가할 수 없습니다: %s" % err)
-            return self._confirm(chat, user, spec["code"], "add", None, spec,
-                                 "확인: 종목 추가 %s · 시드 %s · %s · %s · 코어 비율 19%%\n다음 재시작 때 매매 시작." % (
-                                     spec["code"], fmt_won(spec["seed"]), "ETF" if spec["etf"] else "주식",
-                                     spec["market"]))
+            lookup = h.lookup_symbol(code) if hasattr(h, "lookup_symbol") else {
+                "ok": False, "code": code, "name": None, "price": None,
+                "market": "KOSPI", "etf": False, "error": "조회 미지원",
+            }
+            if lookup.get("name"):
+                spec["name"] = lookup["name"]
+            if parsed["mode"] == "code" and lookup.get("ok"):
+                spec["etf"] = bool(lookup.get("etf"))
+                spec["market"] = lookup.get("market") or "KOSPI"
+            is_excluded = bool(getattr(h, "is_excluded_symbol", lambda _c: False)(code))
+            if is_excluded:
+                spec["allow_excluded"] = True
+            return self._confirm(
+                chat, user, code, "add", None, spec,
+                self._format_add_confirm(code, spec, lookup, is_excluded),
+            )
         v = parse_number(t, field)
         if v is None:
             return self.send("%s 는 숫자 하나만 입력하세요 (예: %s). 아직 대기 중입니다." % (
@@ -353,5 +420,9 @@ class Telegram:
             return self.send("취소했습니다. 바꾸지 않았습니다.")
         src, ref = "telegram:%s" % user, "update:%s" % uid
         if field == "add":
-            return self.send(self.handlers.add_symbol(new, source=src, ref=ref))
+            msg = self.handlers.add_symbol(new, source=src, ref=ref)
+            inline = None
+            if code in self.handlers.symbols():
+                inline = [[{"text": "💵 %s 시드 조절" % code, "callback_data": "set:%s:seed" % code}]]
+            return self.send(msg, inline=inline)
         self.send(self.handlers.request(code, field, new, source=src, ref=ref))

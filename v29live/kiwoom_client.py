@@ -20,6 +20,8 @@ KST = timezone(timedelta(hours=9))
 BASES = {"mock": "https://mockapi.kiwoom.com", "real": "https://api.kiwoom.com"}
 TOKEN_PATH = "/oauth2/token"
 APIS = {
+    "ka10001": "/api/dostk/stkinfo",   # 주식기본정보
+    "ka10100": "/api/dostk/stkinfo",   # 종목정보 조회
     "ka10080": "/api/dostk/chart",     # 분봉
     "kt00001": "/api/dostk/acnt",      # 예수금
     "kt00018": "/api/dostk/acnt",      # 잔고
@@ -126,6 +128,48 @@ def code6(raw):
     if len(c) == 7 and c[0] in "AJQ":
         c = c[1:]
     return c.split("_")[0]
+
+
+_ETF_BRANDS = (
+    "KODEX", "TIGER", "KBSTAR", "RISE", "ACE", "ARIRANG", "PLUS", "HANARO",
+    "SOL", "KOSEF", "KIWOOM", "TIMEFOLIO", "WOORI", "TREX", "SMART", "FOCUS",
+    "BNK", "1Q", "KOACT", "UNICORN", "KTOP", "MIGHTY", "POWER",
+)
+_ETF_NAME_RE = re.compile(r"^(?:%s)(?:\s|$)" % "|".join(_ETF_BRANDS))
+
+
+def _infer_etf(name, info=None):
+    if info:
+        if isinstance(info.get("etf"), bool):
+            return info["etf"]
+        mcode = str(info.get("marketCode") or info.get("mrkt_tp") or "").strip()
+        if mcode == "8":
+            return True
+        for k in ("marketName", "upName", "listName"):
+            v = str(info.get(k) or "").upper()
+            if "ETF" in v or "ETN" in v:
+                return True
+    u = str(name or "").strip().upper()
+    return "ETF" in u or "ETN" in u or bool(_ETF_NAME_RE.match(u))
+
+
+def _infer_market(info):
+    if not info:
+        return None
+    m = str(info.get("market") or "").strip().upper()
+    if m in ("KOSPI", "KOSDAQ"):
+        return m
+    mcode = str(info.get("marketCode") or info.get("mrkt_tp") or "").strip()
+    if mcode == "10":
+        return "KOSDAQ"
+    if mcode in ("0", "8"):
+        return "KOSPI"
+    mname = str(info.get("marketName") or "").strip().upper()
+    if "코스닥" in mname or "KOSDAQ" in mname:
+        return "KOSDAQ"
+    if "거래소" in mname or "코스피" in mname or "KOSPI" in mname:
+        return "KOSPI"
+    return None
 
 
 def side_of(row):
@@ -255,6 +299,54 @@ class Client:
         raise KiwoomError("%s: 연속조회 %d쪽 초과" % (api_id, MAX_PAGES))
 
     # ---- 시세 ----
+    def stock_info(self, code):
+        """종목명·현재가·시장·ETF 여부 조회 (ka10001 기본, ka10100/ka10080 보조)."""
+        code = code6(code)
+        name = ""
+        price = None
+        market = None
+        etf = None
+        ka10001_missing = False
+        try:
+            data, _ = self.query("ka10001", {"stk_cd": code})
+            name = str(data.get("stk_nm") or data.get("name") or "").strip()
+            raw_px = data.get("cur_prc")
+            if raw_px not in (None, ""):
+                px = num(raw_px)
+                if px > 0:
+                    price = px
+            market = _infer_market(data)
+            if isinstance(data.get("etf"), bool):
+                etf = data["etf"]
+        except AttributeError:
+            ka10001_missing = True
+        if ka10001_missing:
+            bars = self.minute_bars(code)
+            if bars:
+                price = bars[-1][4]
+        if not name and price is None:
+            raise KiwoomError("종목 정보 없음: %s" % code)
+        if not ka10001_missing and (market is None or etf is None):
+            try:
+                info2, _ = self.query("ka10100", {"stk_cd": code})
+                if not name:
+                    name = str(info2.get("name") or info2.get("stk_nm") or "").strip()
+                if market is None:
+                    market = _infer_market(info2)
+                if etf is None:
+                    etf = _infer_etf(name, info2)
+            except (KiwoomError, AttributeError):
+                pass
+        if etf is None:
+            etf = _infer_etf(name)
+        return {
+            "code": code,
+            "name": name or code,
+            "price": price,
+            "market": market or "KOSPI",
+            "etf": bool(etf),
+        }
+
     def minute_bars(self, code):
         """-> [(YYYYMMDDHHMMSS, o, h, l, c, v)] 오래된 것부터. 첫 쪽(최근 약 900봉)만 읽는다."""
         data, _ = self.query("ka10080", {"stk_cd": code, "tic_scope": "1", "upd_stkpc_tp": "1"})

@@ -2255,3 +2255,32 @@ sudo -n systemctl start kiwoom-v29-live.service
     - 주문 0건 근거: `v29live.db` (`mode=ro`) `orders` `0`건, `kv.link:475050` `null`, `kv.halts` `None`, `heartbeat.open_orders=0`, `/var/lib/kiwoom-v29-live` (`kiwoom-v29:kiwoom-v29 0750`) 쓰기 권한 정상.
     - 매직스플릿 무변경·무간섭: `magicsplit-telegram.service` `active (running)` (`MainPID=748482`) 유지 및 `/home/hatch/magicsplit/keys`·`/home/hatch/magicsplit/data`·`/home/hatch/keys` 무변경 확인.
 
+---
+
+## item 87 텔레그램 메뉴 변경 및 정정 구현 초안 (1단계 구현 워커, 2026-12-14)
+
+- **기준 커밋**: `98dcf6843ab69035c9cb5b9b3d66e850e448606f` (item 86 최종 `main`)
+- **작업 브랜치**: `v29-telegram-menu-item87` (프로덕션 코드 + `VERIFY.md` 초안만 반영, `v29live/tests/` 미수정, `/opt/kiwoom-v29-live` 배포·재시작·`git push` 미실행)
+- **구현 요약**:
+  1. **`v29live/telegram_bot.py`**:
+     - 하단 고정 2x2 키보드(`REPLY_KEYBOARD`)에서 `"🚀 시스템 업데이트"`(`KB_UPDATE`)를 제거하고 `"➕ 종목 추가"`(`KB_ADD`)로 교체(`🔫 스나이퍼 레이더 | 🔄 잔고 동기화` / `⚙️ 전술 제어반 | ➕ 종목 추가`). 기존 `"🚀 시스템 업데이트"`·`/system`·`/info`는 구 키보드 호환 텍스트 명령으로 유지.
+     - `"➕ 종목 추가"`(하단 키보드 및 전술 제어반 인라인 버튼) 입력 시 6자리 종목번호 입력 안내(취소 `/cancel` 포함)를 전송하고 `tg_wait` 대기 상태로 진입(`parse_add_input`으로 6자리 종목번호 `^[0-9A-Z]{6}$` 및 기존 4토큰 상세 입력 호환).
+     - 입력 후 중복 확인(`check_new_symbol`), 키움 시세 API 조회(`lookup_symbol`), 매직스플릿 제외 종목 확인(`is_excluded_symbol`)을 거쳐 확인 메시지 및 `[✅ 적용]` / `[❌ 취소]` 인라인 버튼을 표시. 제외 종목이어도 차단하지 않고 `"⚠️ 매직스플릿 종목입니다. 그래도 추가할까요?"` 안내 후 확인 시 추가(item 87 정정 반영). 시세 조회 실패 시 예외 없이 실패 사유를 표시한 안전 확인 흐름 제공.
+     - 추가 저장 완료 시 해당 종목의 시드를 바로 조절할 수 있는 `💵 <종목> 시드 조절` 인라인 버튼을 함께 제공하고, 전술 제어반 다종목 선택 버튼에도 종목 라벨·현재 값을 표시.
+  2. **`v29live/kiwoom_client.py`**:
+     - `APIS`에 `ka10001`(`/api/dostk/stkinfo` 주식기본정보)·`ka10100`(`/api/dostk/stkinfo` 종목정보 조회) 등록 및 읽기 전용 `Client.stock_info(code)` 추가(종목명 `stk_nm`·현재가 `cur_prc` 조회, 가짜 서버 등에서 `ka10001` 미구현 시 `minute_bars` 보조 및 `ka10100`/종목명 기반 `market`·`etf` 추정).
+  3. **`v29live/config.py`**:
+     - `DEFAULT_ADD_SEED = 1_000_000` 추가.
+     - `add_symbol(..., allow_excluded=True)`에서 선택적 `name` 및 확인된 제외 종목의 `allow_excluded=True` 플래그를 보존하고, `validate()`·`_apply_runtime_overrides_data()`에서 `allow_excluded=True` 항목은 `exclude_symbols`에 포함돼 있더라도 거부하거나 건너뛰지 않도록 보장(읽기 전용 `/etc` 환경의 `<db_path>.runtime.json` 및 쓰기 가능한 `config.json` 모두 재시작 후 정상 로드·매매 유지). 기존 `allow_excluded` 없는 오설정/레거시 `exclude_symbols` 거부 규칙은 유지.
+  4. **`v29live/runner.py`**:
+     - `Runner.lookup_symbol()`, `Runner.is_excluded_symbol()`, `Runner.symbol_label()`, `Runner._symbol_spec()` 추가.
+     - `Runner.check_new_symbol()`에서 `exclude_symbols` 차단 제거(중복 종목만 거부) 및 `Runner.add_symbol()`에서 `allow_excluded=True` 저장 지원.
+     - `Runner.symbols()`, `Runner.current()`, `Runner.request()`, `Runner.symbol_list()`, `Runner.radar()`가 실행 중 종목뿐 아니라 추가 직후 `pending_restart` 상태인 종목의 종목별 시드·코어비율 조회/수정/표시도 지원하도록 보완.
+- **1단계 확인 결과 (`tests/` 미수정 기준)**:
+  - Python AST 검사(`v29live/**/*.py` 44개 파일): `AST_OK count=44`.
+  - 기존 관련 단위 테스트 실행:
+    - `test_independent_monitoring`: `Ran 14 tests — OK`.
+    - `test_telegram` + `test_item86_runtime_config` + `test_safety`: `Ran 73 tests — 72 OK, 1 FAIL` (`test_telegram.Menu.test_start_shows_fixed_2x2_keyboard` 1건만 기존 2x2 키보드 라벨 `"🚀 시스템 업데이트"` 단언으로 인해 예상대로 실패, 2단계 테스트 워커가 메뉴 변경에 맞춰 갱신 필요).
+  - 격리 임시 디렉터리(`etc` `0555`, `config.json` `0440`, 가짜 `ka10001`/`ka10100` 포함) 스모크 검증: 2x2 키보드 교체, 잘못된 형식·`/cancel`·중복·조회 실패 안전 처리, 일반/매직스플릿 제외 종목(`exclude_symbols`) 안내·확인 후 `<db_path>.runtime.json` 저장, 재시작 전/후 종목별 시드 변경, `--check` 종료 `0` 및 재시작 후 정상 틱 처리를 확인(`ITEM87_SMOKE_OK`).
+
+

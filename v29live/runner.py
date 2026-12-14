@@ -337,6 +337,14 @@ class Runner:
         emit("info", msg.replace("\n", " | "), code, True)
         return True
 
+    def _symbol_spec(self, code):
+        if code in self.specs:
+            return self.specs[code]
+        for s in self.cfg.get("symbols") or []:
+            if str(s.get("code")) == code:
+                return s
+        return None
+
     def request(self, code, field, value, source, ref):
         """텔레그램 확인 버튼 -> 설정 파일에 영속 + 반영 대기열. 미체결 주문이 없으면 바로 반영."""
         at = self.now().isoformat(timespec="seconds")
@@ -349,7 +357,17 @@ class Runner:
         except (C.ConfigError, OSError) as e:
             self.store.log_setting(at, code, field, before, value, source, ref, "FILE_ERROR")
             return "설정 파일에 쓰지 못해 바꾸지 않았습니다: %s" % e
-        self.specs[code][field] = value
+        spec = self._symbol_spec(code)
+        if spec is not None:
+            spec[field] = value
+        if code not in self.traders:
+            seed = value if field == "seed" else self.current(code, "seed")
+            ratio = value if field == "core_ratio" else self.current(code, "core_ratio")
+            self.store.log_setting(at, code, field, before, value, source, ref, "SAVED")
+            return ("✅ 설정 저장: %s %s\n이전 값 %s → 바뀐 값 %s\n"
+                    "재시작 대기 중인 종목입니다. 다음 재시작 때 1층 크기 %s 로 매매를 시작합니다." % (
+                        code, FIELDS[field], fmt_value(field, before), fmt_value(field, value),
+                        fmt_won(seed * 0.6 * ratio)))
         self.store.queue_setting(code, field, value, at, ref)
         self.store.log_setting(at, code, field, before, value, source, ref, "QUEUED")
         if self.apply_queued(code):
@@ -360,12 +378,40 @@ class Runner:
         return ("✅ 설정 저장: %s %s\n이전 값 %s → 바뀐 값 %s\n미체결 주문이 있어 정리 뒤 다음 1분봉 판정부터 반영하고, "
                 "반영되면 다시 알립니다." % (code, FIELDS[field], fmt_value(field, before), fmt_value(field, value)))
 
+    def is_excluded_symbol(self, code):
+        return str(code) in {str(x) for x in self.cfg.get("exclude_symbols") or []}
+
+    def lookup_symbol(self, code):
+        """추가 전 종목명·현재가·시장·ETF 여부를 조회한다. 실패 시 예외 대신 안전하게 실패 정보를 반환한다."""
+        code = str(code).strip().upper()
+        if self.client is None:
+            return {
+                "ok": False, "code": code, "name": None, "price": None,
+                "market": "KOSPI", "etf": False, "error": "시세 클라이언트 없음",
+            }
+        try:
+            info = self.client.stock_info(code)
+            return {
+                "ok": True,
+                "code": info.get("code") or code,
+                "name": info.get("name") or code,
+                "price": info.get("price"),
+                "market": info.get("market") or "KOSPI",
+                "etf": bool(info.get("etf")),
+                "error": None,
+            }
+        except Exception as e:
+            err = "%s: %s" % (type(e).__name__, e) if str(e) else type(e).__name__
+            self.log("warning", "종목 추가 시세 조회 실패(%s): %s" % (code, err), code, notify=False)
+            return {
+                "ok": False, "code": code, "name": None, "price": None,
+                "market": "KOSPI", "etf": False, "error": str(e) or type(e).__name__,
+            }
+
     def check_new_symbol(self, spec):
-        code = spec["code"]
+        code = str(spec["code"])
         if code in self.specs or any(str(s.get("code")) == code for s in self.cfg["symbols"]):
-            return "%s 는 이미 설정에 있음" % code
-        if code in {str(x) for x in self.cfg.get("exclude_symbols") or []}:
-            return "%s 는 exclude_symbols(다른 프로그램 종목)에 있음" % code
+            return "%s 는 이미 설정에 있음 (중복 종목)" % code
         return ""
 
     def add_symbol(self, spec, source, ref):
@@ -373,27 +419,67 @@ class Runner:
         err = self.check_new_symbol(spec)
         if err:
             return "추가하지 않았습니다: " + err
+        code = str(spec["code"])
+        is_excluded = self.is_excluded_symbol(code)
+        entry = {
+            "code": code,
+            "seed": int(spec["seed"]),
+            "core_ratio": float(spec.get("core_ratio", 0.19)),
+            "market": spec.get("market", "KOSPI"),
+            "etf": bool(spec["etf"]),
+            "enabled": True,
+        }
+        if spec.get("name"):
+            entry["name"] = str(spec["name"])
+        if is_excluded or spec.get("allow_excluded"):
+            entry["allow_excluded"] = True
         try:
             C.add_symbol(
-                self.cfg["_path"], dict(spec, core_ratio=0.19, enabled=True),
+                self.cfg["_path"], entry,
                 runtime_path=self.cfg.get("_runtime_path") or C.resolve_runtime_path(self.cfg),
+                allow_excluded=True,
             )
         except (C.ConfigError, OSError) as e:
-            self.store.log_setting(at, spec["code"], "add", "", json.dumps(spec), source, ref, "FILE_ERROR")
+            self.store.log_setting(at, code, "add", "", json.dumps(spec, ensure_ascii=False), source, ref, "FILE_ERROR")
             return "설정 파일에 쓰지 못해 추가하지 않았습니다: %s" % e
-        self.cfg["symbols"].append(dict(spec, core_ratio=0.19, enabled=False, pending_restart=True))
-        self.store.log_setting(at, spec["code"], "add", "", json.dumps(spec), source, ref, "SAVED")
-        self.log("warning", "종목 추가 저장: %s (다음 재시작 때 시작)" % spec["code"], spec["code"])
-        return "✅ 종목 추가 저장: %s 시드 %s. 설정 파일에 넣었고 다음 재시작 때 키움 보유·미체결 대조 뒤 매매를 시작합니다." % (
-            spec["code"], fmt_won(spec["seed"]))
+        self.cfg["symbols"].append(dict(entry, enabled=False, pending_restart=True))
+        self.store.log_setting(at, code, "add", "", json.dumps(entry, ensure_ascii=False), source, ref, "SAVED")
+        excl_note = " (매직스플릿 제외 목록 포함 확인)" if is_excluded else ""
+        self.log("warning", "종목 추가 저장: %s%s (다음 재시작 때 시작)" % (code, excl_note), code)
+        name_part = (" (%s)" % entry["name"]) if entry.get("name") and entry["name"] != code else ""
+        return ("✅ 종목 추가 저장: %s%s 시드 %s%s.\n"
+                "설정에 저장했고 다음 재시작 때 키움 보유·미체결 대조 뒤 매매를 시작합니다.\n"
+                "시드는 종목별 설정에서 언제든 조절할 수 있습니다." % (
+                    code, name_part, fmt_won(entry["seed"]), excl_note))
 
     # ---------- 텔레그램 핸들러 ----------
     def symbols(self):
-        return list(self.specs)
+        out = []
+        seen = set()
+        for code in self.specs:
+            if code not in seen:
+                out.append(code)
+                seen.add(code)
+        for s in self.cfg.get("symbols") or []:
+            code = str(s.get("code", ""))
+            if code and code not in seen and s.get("pending_restart"):
+                out.append(code)
+                seen.add(code)
+        return out
+
+    def symbol_label(self, code):
+        spec = self._symbol_spec(code)
+        name = str((spec or {}).get("name") or "").strip()
+        return "%s %s" % (code, name) if name and name != code else code
 
     def current(self, code, field):
-        e = self.traders[code].e
-        return e.c.seed if field == "seed" else e.c.ratio
+        if code in self.traders:
+            e = self.traders[code].e
+            return e.c.seed if field == "seed" else e.c.ratio
+        spec = self._symbol_spec(code)
+        if spec is None:
+            raise KeyError(code)
+        return spec["seed"] if field == "seed" else spec.get("core_ratio", 0.19)
 
     def trading_on(self):
         return not self.store.get("paused")
@@ -453,6 +539,9 @@ class Runner:
             lines.append("  오늘 수익 %s · 평가액 %s · 수익률 %s" % (
                 fmt_won(pnl) if pnl is not None else "-", fmt_won(val),
                 "%.2f%%" % ((val / cost - 1) * 100) if cost and px else "-"))
+        pending = [s["code"] for s in self.cfg.get("symbols") or [] if s.get("pending_restart")]
+        if pending:
+            lines.append("⏳ 재시작 대기 종목: %s (다음 재시작 때 매매 시작)" % ", ".join(pending))
         return "\n".join(lines)
 
     def _gate(self, t):
@@ -517,6 +606,11 @@ class Runner:
                 lines.append("• %s %s · %s · %s · 시드 %s · 코어 %.0f%% · %d주 %d층" % (
                     code, s.get("name", ""), "ETF" if s["etf"] else "주식", s.get("market", "KOSPI"),
                     fmt_won(e.c.seed), e.c.ratio * 100, e.shares, len(e.stack)))
+            elif s.get("pending_restart"):
+                excl = " · 매직스플릿" if s.get("allow_excluded") else ""
+                lines.append("• %s %s · %s · %s · 시드 %s · 코어 %.0f%% · 재시작 대기%s" % (
+                    code, s.get("name", ""), "ETF" if s.get("etf") else "주식", s.get("market", "KOSPI"),
+                    fmt_won(s["seed"]), float(s.get("core_ratio", 0.19)) * 100, excl))
             else:
                 lines.append("• %s · 꺼짐/재시작 대기" % code)
         return "\n".join(lines)

@@ -11,6 +11,7 @@ MODES = ("dryrun", "mock", "real")
 REAL_CONFIRM = "REAL-ORDERS-ON"
 MIN_SEED = 500_000
 MAX_SEED = 1_000_000_000
+DEFAULT_ADD_SEED = 1_000_000
 RATIO_RANGE = (0.05, 0.40)
 CODE_RE = re.compile(r"^[0-9A-Z]{6}$")
 
@@ -123,7 +124,7 @@ def validate(c):
             raise ConfigError("종목코드 형식 이상: %r" % code)
         if code in seen:
             raise ConfigError("같은 종목이 두 번: %s" % code)
-        if code in excl:
+        if code in excl and not s.get("allow_excluded"):
             raise ConfigError("%s 는 exclude_symbols(다른 프로그램이 다루는 종목)에 있어 거부" % code)
         seen.add(code)
         s["code"] = code
@@ -350,7 +351,7 @@ def _apply_runtime_overrides_data(merged, rt):
         if not isinstance(spec, dict):
             raise ConfigError("런타임 설정 added_symbols 항목 형식 오류")
         code = str(spec.get("code", ""))
-        if code in existing_codes or code in excl:
+        if code in existing_codes or (code in excl and not spec.get("allow_excluded")):
             continue
         item = copy.deepcopy(spec)
         ov = syms.get(code)
@@ -472,7 +473,7 @@ def _atomic_write(path, raw):
         raise
 
 
-def add_symbol(path, spec, runtime_path=None):
+def add_symbol(path, spec, runtime_path=None, allow_excluded=True):
     """설정 파일(쓰기 불가 시 런타임 오버라이드 파일) symbols 끝에 한 종목 추가. 다음 재시작 때 반영."""
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
@@ -481,6 +482,11 @@ def add_symbol(path, spec, runtime_path=None):
     rt = _load_runtime(rt_path)
     new_entry = {k: spec[k] for k in ("code", "seed", "core_ratio", "market", "etf", "enabled")}
     code = str(new_entry["code"])
+    if spec.get("name"):
+        new_entry["name"] = str(spec["name"])
+    excl = {str(x) for x in merged_base.get("exclude_symbols") or []}
+    if allow_excluded and (code in excl or spec.get("allow_excluded")):
+        new_entry["allow_excluded"] = True
     if any(str(s.get("code")) == code for s in raw.get("symbols", [])) or any(
             str(s.get("code")) == code for s in rt["added_symbols"]):
         raise ConfigError("같은 종목이 두 번: %s" % code)
