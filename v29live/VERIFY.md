@@ -1933,3 +1933,72 @@ sudo rm -r /opt/kiwoom-v29-live
 - 작업 전 원격 main과 로컬 HEAD가 item 80 기준 커밋 `66fb16afcad79c000c698df5eea8fd035e8df785`와 일치함을 확인했다.
 - 원본 CSV의 SHA-256을 item 80 기록과 대조하고 날짜별로 중복을 제거해 종료일별 687일과 689일을 확인했다.
 - `verify_real_data.py`와 `replay.py`의 종료일·분배금 설정을 대조해 §3을 보완하고 서두에 item 80 결과 위치를 안내했다. 문서만 수정했으며 replay와 테스트는 재실행하지 않았다.
+
+## item 82 — 실전 시작 준비 1단계: 설정 채우기 (1/2단계, 2026-12-14)
+
+- **기준 커밋 확인**: 원격 `main` fetch 후 `HEAD` = `2492ccb7430379a962f2f90c491da1d8a81c3493` 일치 확인. 로컬 작업 브랜치 `item82-config` (push 미실시).
+- **금지사항 준수 확인**: 서비스 `start`/`restart`/`enable` 0회(`kiwoom-v29-live`, `kiwoom-v29-live-watchdog` 모두 `inactive`), dryrun 시작 0회(`/var/lib/kiwoom-v29-live` 빈 디렉터리 유지), 실전 주문 0건, 토큰 발급 0건, `mode=real` 전환 없음, 비밀값·토큰·계좌번호 열람 및 기록 0건, 매직스플릿 원장/기록장/키 파일 무변경(읽기 전용 조회 전후 SHA-256 일치).
+
+### 1. 변경 전후 `--check` 점검 (`kiwoom-v29` 권한, `/opt/kiwoom-v29-live`에서 실행)
+
+```bash
+cd /opt/kiwoom-v29-live
+sudo -n -u kiwoom-v29 env -i PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \
+    python3 -X utf8 -m v29live --config /etc/kiwoom-v29-live/config.json --check
+```
+
+- **변경 전**: 종료 코드 `0`, `BLOCKED` 0건, `WARNING` **4건**:
+  1. `risk.alert_fallback_webhook 이 비어 있습니다: 텔레그램 장애·프로세스 중단 시 외부 사용자 전달 경로가 없습니다.`
+  2. `risk.alert_fallback_log_path 가 비어 있습니다: 텔레그램 장애 시 별도 대체 알림 JSONL 파일이 기록되지 않습니다.`
+  3. `텔레그램과 risk.alert_fallback_webhook 이 모두 비어 있어 외부 사용자 알림 채널이 전혀 없습니다.`
+  4. `risk.watchdog_ping_url 이 비어 있습니다: 감시견 자체가 멈추거나 서버가 꺼지면 외부에서 감지할 경로가 systemd 재시작과 매매 프로세스의 감시견 확인뿐입니다 (서버 전체 중단은 감지 못 함).`
+- **변경 후**: 종료 코드 `0`, `BLOCKED` 0건, `WARNING` **3건** (4건 → 3건, 1건 해소):
+  - 해소됨: `risk.alert_fallback_log_path` 경고 (단, `alerts.py`상 로컬 JSONL 기록만으로는 `LOGGED_ONLY`, `ext_delivered=False`이므로 외부 전달 채널 대체가 아님).
+  - 남은 3건: ① `risk.alert_fallback_webhook` 빈 값, ② `텔레그램과 risk.alert_fallback_webhook` 모두 빈 값, ③ `risk.watchdog_ping_url` 빈 값.
+- **설정 파일 권한 유지**: `/etc/kiwoom-v29-live/config.json` `root:kiwoom-v29 0640` 유지(`appkey.txt`·`secretkey.txt` `root:kiwoom-v29 0440` 무변경). `mode=dryrun`, `real_confirm=""`, `quote_env=mock`, `risk.unknown_order_link=halt`, `risk.allow_real_without_fallback_webhook=false`, `symbols=['475050']` 유지.
+
+### 2. 비밀값 없이 반영한 항목 (`/etc/kiwoom-v29-live/config.json`)
+
+1. **`exclude_symbols` (27종목)**:
+   - 추출 근거: 매직스플릿 원장 DB(`<기존 운영 계정 홈>/magicsplit/data/R<10자리>.db`, SHA-256 `dd99c10d33acc0385494ae40d32ce471f0ffa60706cfa892078f8169f13ee6e6`, `-wal`/`-shm` 없음)를 `sqlite3` `uri=True` `?mode=ro&immutable=1` 읽기 전용으로 조회한 결과 `tb_auto_config (ac_mode='AUTO')` 27종목과 `tb_trade` `DISTINCT tr_code` 27종목이 완전 일치했다. 조회 전후 원장·백업·`orders.db` SHA-256 동일.
+   - 반영 목록(27개, 오름차순): `000660`, `000720`, `0015G0`, `0046A0`, `005380`, `005490`, `005930`, `007660`, `0148J0`, `018880`, `022100`, `032820`, `035420`, `066570`, `145020`, `148020`, `178920`, `247540`, `281740`, `360750`, `371160`, `371460`, `394280`, `411060`, `449450`, `462010`, `570100`.
+   - 충돌 점검: v29 대상 종목 `475050` 은 `tb_auto_config`·`tb_trade` 모두에 없어 겹침 0건.
+2. **`risk.min_cash_reserve_krw` 제안값: `500000` (500,000원, 풀이님 최종 확정 필요)**:
+   - 코드 동작 확인:
+     - `v29live/config.py`: 기본값 `0`.
+     - `v29live/replay.py` · `trader.py` · `engine_v29.py`: 오프라인 가상 장부(`Engine.available() = core + reserve + vault`, 시드 `1,000,000`원 기준 코어 `600,000`원 + 예비 현금 `400,000`원, 1층 예산 `114,000`원)만 사용하며 `min_cash_reserve_krw`를 참조하지 않음.
+     - `v29live/runner.py`: `dryrun`에서는 `self.broker is None`이라 미적용.
+     - `v29live/broker.py` (`_checks`): `mock`/`real` 매수 주문 직전 `cash = orderable_cash()` (`kt00001` `100stk_ord_alow_amt`, 계좌 전체 100% 종목 주문가능금액) 대비 `need (= qty * price * 1.0007) + min_cash_reserve_krw > cash` 이면 매수를 차단한다.
+   - 제안값 `500,000`원 근거: 시드 `1,000,000`원의 50%(1층 예산 `114,000`원의 약 4.4회분)를 공용 계좌의 최소 잔류 예수금 하한으로 설정해 `0`원(무보호) 상태를 피하면서도, 계좌 예수금이 `1,000,000`원 부근인 경우에도 초기 1~4층(약 `456,000`원) 진입 여유를 남기는 보수적 제안값이다.
+   - 최종 확정 기준: 3단계(`dryrun`)에서 실제 계좌 `100stk_ord_alow_amt` 확인 후 `max(타 프로그램 유보 필요액, 계좌 주문가능금액 - 1,000,000)` 기준으로 풀이님이 확정해야 한다. (주의: `계좌 주문가능금액 < 1,000,000 + min_cash_reserve_krw` 이면 v29 시드 전체 투입이 제한되며, `< 114,080 + min_cash_reserve_krw` 이면 1층 진입부터 차단된다.)
+3. **`risk.alert_fallback_log_path`**:
+   - `/var/lib/kiwoom-v29-live/v29live.fallback.jsonl` 설정(`/var/lib/kiwoom-v29-live` `0750 kiwoom-v29:kiwoom-v29`, 유닛 `ReadWritePaths` 범위 내, `db_path`·`lock_path`·`log_path`·`heartbeat_path`와 비중복).
+
+### 3. `telegram.token_file` (`@magic324342Bot`) 탐색·충돌 확인 및 매치
+
+- **토큰 파일 탐색(토큰 값 미출력·원본 무변경)**:
+  - `<기존 운영 계정 홈>/magicsplit/keys/magicsplit_telegram.json` 은 현재 `magicsplit-telegram.service`가 실행 중인 실전 봇(`@magicsplit_live_bot`)용이므로 사용하지 않음.
+  - `<기존 운영 계정 홈>/magicsplit/keys/magicsplit_telegram_test.json` 및 `<기존 운영 계정 홈>/keys/magicsplit_telegram.json` 두 파일에 동일 토큰이 들어 있으며, 메모리 내 `getMe` 확인 결과 `username=magic324342Bot`, `is_bot=True` 로 확인됨(실전 봇 토큰과 다름).
+  - `/etc/systemd/system/` 및 실행 중 프로세스(`ps -ef`)에 `magicsplit_telegram_test.json`이나 `<기존 운영 계정 홈>/keys/magicsplit_telegram.json`을 쓰는 활성 서비스가 없음을 확인(`magicsplit-telegram-test.service`는 `inactive (dead)`/`disabled`이며 환경변수도 실전 JSON을 가리킴).
+- **409 충돌 및 웹훅 확인**:
+  - `@magic324342Bot` 토큰에 대해 메모리 내 읽기 전용 확인 결과 `getWebhookInfo`=`webhook_url_set=False`, `pending_update_count=0`, `getUpdates?timeout=0&limit=1`=`HTTP 200 ok=True error_code=None count=0` 으로 **409 Conflict 및 타 프로세스 폴링 없음** 확인.
+- **분리 파일 배치 및 설정 매치**:
+  - 매직스플릿 JSON 형식(`{"bot_token": ..., "chat_id": ...}`)과 달리 `v29live` `config.read_secret_file`은 순수 토큰 문자열 파일을 읽으므로, 원본 파일·키·DB를 건드리지 않고 메모리에서만 토큰을 읽어 `/etc/kiwoom-v29-live/telegram_token.txt`(`root:kiwoom-v29 0440`, 46바이트)로 분리 배치했다.
+  - 권한 확인: `kiwoom-v29` 읽기 가능·쓰기 거부, 비특권 계정 읽기 거부, `config.load` + `read_secret_file` 정상 로드 확인.
+  - `/etc/kiwoom-v29-live/config.json`의 `telegram.token_file`을 `"/etc/kiwoom-v29-live/telegram_token.txt"`로 설정(`root:kiwoom-v29 0640` 유지). `chat_id`(`""`)와 `allowed_user_ids`(`[]`)는 풀이님이 `@magic324342Bot`에 `/start`를 보낸 뒤 확인·입력해야 하므로 비워 둠(따라서 `--check`의 `chat_id` 미설정 기준 `텔레그램과 risk.alert_fallback_webhook 이 모두 비어 있어` 경고는 계속 유지, 총 `WARNING` 3건·종료 `0`).
+
+### 4. `account_no` · `account_label` 파일명 수준 확인 범위 (계좌번호·비밀값 미기재)
+
+- `<기존 운영 계정 홈>/keys/` 및 `<기존 운영 계정 홈>/magicsplit/keys/` 파일명 확인 결과: `<8자리 계좌 앞부분>_appkey.txt` · `<8자리 계좌 앞부분>_secretkey.txt` 형태로 계좌번호 앞 8자리 패턴이 파일명에 포함돼 있으나, 뒤 2자리 상품코드는 키 파일명만으로 확정할 수 없고 키 파일 내용은 열람하지 않았다. 같은 디렉터리의 `magicsplit_telegram.json`은 매직스플릿 전용이므로 공유하지 않는다.
+- `<기존 운영 계정 홈>/magicsplit/data/` 파일명 및 `magicsplit.service` (`--quote real`) 맥락상 실전(`R`) 계좌용 키임은 파일명·옵션 수준에서 추정 가능하나, `/etc/kiwoom-v29-live/`에는 item 79에서 `appkey.txt`·`secretkey.txt`(`root:kiwoom-v29 0440`)로 계좌번호 없는 파일명으로 분리돼 있다.
+- 현재 `/etc/kiwoom-v29-live/config.json`의 `account_no`와 `account_label`은 모두 `""`(비어 있음) 유지. `dryrun`에서는 허용되나 `mode=real`에서는 `account_no`(10자리)가 필수이므로 실전 전환 전 풀이님이 영웅문/키움 앱과 대조해 직접 입력해야 한다.
+
+### 5. 풀이님 조치 필요 항목 목록
+
+1. **v29 전용 텔레그램 채팅방·사용자 확인 (`@magic324342Bot`)**: `@magic324342Bot`으로 `/start` 메시지를 전송해 `chat_id`와 본인 `from.id`(`allowed_user_ids`)를 확인한 뒤 `/etc/kiwoom-v29-live/config.json`의 `telegram.chat_id`, `telegram.allowed_user_ids`에 입력 (`telegram.token_file=/etc/kiwoom-v29-live/telegram_token.txt`는 매치 완료).
+2. **외부 대체 알림 웹훅 (`risk.alert_fallback_webhook`)**: HTTP/HTTPS 웹훅 URL 입력 (`mode=real` 필수, `allow_real_without_fallback_webhook=false` 유지) 및 `--fallback-test` / `--fallback-confirm` 사람 수신 확인.
+3. **감시견 dead-man ping (`risk.watchdog_ping_url`)**: 외부 모니터링 URL 입력 및 끊김 경보 수신 시험.
+4. **계좌번호·별칭 (`account_no`, `account_label`)**: 영웅문/키움 앱 10자리 실전 계좌번호 대조 입력 및 계좌번호가 포함되지 않은 별칭 지정.
+5. **유보 예수금 (`risk.min_cash_reserve_krw`) 확정**: 제안값 `500000`원을 실제 계좌 `100stk_ord_alow_amt` 확인 후 최종 확정(필요 시 조정).
+6. **2단계(토큰 경합 해결)**: v29 전용 실전 앱키/시크릿키 별도 발급 및 `/etc/kiwoom-v29-live/{appkey,secretkey}.txt` 교체 (현재 키는 매직스플릿과 동일 계좌 키 사본이라 동시 기동 시 토큰 경합 발생).
+7. **(3~4단계 별도 승인)** `dryrun` 시작 및 실전(`mode=real`, `real_confirm="REAL-ORDERS-ON"`, `quote_env`) 전환은 1·2단계 완료 후 별도 승인으로 진행.
