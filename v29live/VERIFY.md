@@ -2453,6 +2453,32 @@ sudo -n systemctl start kiwoom-v29-live.service
   - Python 3.10 AST 전수 검사 (`v29live/**/*.py` 46개 파일): **`AST_OK count=46`**
   - 전체 오프라인 `unittest` (`PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v`): **`Ran 367 tests in 399.580s — OK (skipped=1)`** (총 367건: 통과 366건, 실패 0건, 오류 0건, 건너뜀 1건 — `RealDataRepro.test_475050_fills_byte_identical`, 사유 `'V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀'`).
 
+---
+
+### 8. item 88 독립 교차 검증, `/opt` 배포·서비스 재시작 확인 및 `main` push (3단계 검증·배포 워커, 2026-12-14)
+
+- **판정: `VERDICT: PASS`** (실전·모의 주문 0건, 실전·모의 API 호출 0건, 텔레그램 `getUpdates` 직접 호출 0회, 비밀값·토큰·계좌번호·원시 `chat_id`·정확한 실계좌 원화 금액 미기재).
+- **1) 원격 계보·변경 파일 검증**:
+  - SSH 배포키(`~/.ssh/kiwoom_v29_live_deploy`)로 `git@github.com:now4happy/kiwoom-v29-live.git` `main`을 fetch한 `FETCH_HEAD`(`938ae44be395686fc1e2a7bc4b984af36a047a9a`)에서 `63a0621da6fdfe26d053d092ff64335eed3d7efa` → `d20dc817c18252e097aa049c87cf1bf0a4783423` → `b171061fb0500b83ee83ee10bd45e95b2301ce3c` → `acc557cd80ac3ca325b085ad29ecd98ed3f9712c`까지의 fast-forward 계보를 확인했다.
+  - `git diff --stat 938ae44..acc557c` 결과 변경 파일은 `v29live/__main__.py`, `v29live/kiwoom_client.py`, `v29live/runner.py`, `v29live/tests/test_item88_regression.py`, `v29live/VERIFY.md` 5개뿐임을 확인했다(`v29live/engine_v29.py` SHA-256 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3` 불변, 전략 숫자·돈 설정 미변경).
+- **2) 코드·테스트·보안 독립 감사**:
+  - `git diff 938ae44..acc557c` 검토: `kiwoom_client.py`(`ensure_token` 오류 래핑 및 비-dict 가드, `query` 마지막 재시도 토큰 재발급 재시도 및 비-dict/`h or {}` 가드, `_order` 토큰 실패 `OrderRejected` 전환), `runner.py`(`self.alerts=None` 선초기화 및 `log()` 가드, `_unpersisted_pause` DB 잠금 폴백 및 `persist_halts()` flush, `close_day` `increment_checks=False`·`watch_interval_s` 스로틀·`LedgerError`→`halt`·`save()` `sqlite3.Error` 상태 롤백 및 `notify=True`, `request_stop`/`_stop_requested` 조기 `SIGTERM` 보존, `run_forever` 예외 방어 및 비정상 종료 `clean_shutdown=False`), `__main__.py`(메인 스레드 `SIGTERM`→`runner.request_stop()` 등록·복원), `test_item88_regression.py` 27건이 item 88 요구사항(7개 매매 로직 명세 일치, 9개 장애 경로 및 3건 경계 결함 보완)을 정확히 충족함을 확인했다.
+  - `v29live/VERIFY.md` item 88 점검 표·실전 전환 체크리스트·Muse 질문 전체 보안 패턴 점검 결과 비밀값·토큰·계좌번호·원시 `chat_id`·정확한 실계좌 원화 금액 노출 0건을 확인했다.
+  - Python 3.10 AST 검사(`v29live/**/*.py` 46개 파일 `AST_OK count=46`) 및 전체 오프라인 `unittest`(`PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v`) 직접 재실행 결과: **`Ran 367 tests in 391.660s — OK (skipped=1)`**(통과 `366`건, 건너뜀 `1`건 `RealDataRepro.test_475050_fills_byte_identical` — `'V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀'`, 실패 `0`건, 오류 `0`건).
+- **3) `/opt/kiwoom-v29-live` 배포 및 설정·권한 대조**:
+  - 두 서비스 정지(`kiwoom-v29-live.service` → `kiwoom-v29-live-watchdog.service`) 후 `/opt/kiwoom-v29-live`를 검증 커밋 `acc557cd80ac3ca325b085ad29ecd98ed3f9712c`로 체크아웃하고 `__pycache__` 정리 및 `root:root` 소유·`go-w,a+rX` 권한으로 배포했다(`kiwoom-v29` 읽기·실행 가능, 쓰기 거부 확인).
+  - `/opt/kiwoom-v29-live/v29live/*.py` 18개 파일 SHA-256이 `acc557c`와 전수 일치함을 확인했다(`__main__.py` `67e02570d667ffc4668a03f30880c687f67faaea12ccee2735a547b3f16586e4`, `kiwoom_client.py` `fc3d4bb061d1220a916611b945dbf7e582a85f426ac5de6eb4257fc50ed77cb4`, `runner.py` `bf68f6eed02fb5deee3b10ece6351d28ba19d4714f24ab2220647b71b98829f2`, `engine_v29.py` `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`).
+  - `/etc/systemd/system/kiwoom-v29-live{,-watchdog,-alert@}.service` 3개 유닛이 `/opt/kiwoom-v29-live/v29live/systemd/*`와 `diff -u` 0차이로 일치함을 확인했다.
+  - `/etc/kiwoom-v29-live/config.json` 비비밀 필드 확인: `mode=dryrun`, `quote_env=real`, `real_confirm` 비활성(`""`), `unknown_order_link="halt"`, `symbols=['475050']`, `exclude_symbols` `27`종목, `account_no` `10`자리(값 미출력).
+- **4) `--check` 및 서비스 재시작 직후 상태 확인**:
+  - `kiwoom-v29` 권한 `--check`: 종료 코드 `0`, `BLOCKED` 0건, 수용된 경고 2건(`risk.alert_fallback_webhook`, `risk.watchdog_ping_url`).
+  - `DEPLOY.md` / `DEPLOY_CHECKLIST.md` D3 순서로 `kiwoom-v29-live-watchdog.service` 선기동 후 `kiwoom-v29-live.service`를 기동했다(구버전 `1d35ce4` 정지 시 미구현이던 `SIGTERM` 핸들러로 인해 `pid=767532`가 일시 `PROCESS_DOWN`을 남겼으나 신버전 `acc557c` 기동 직후 즉시 해소됨):
+    - 두 유닛 모두 `enabled` / `active (running)` (`watchdog` `pid=856234`, `trader` `pid=856251`), 기동 후 `/opt/kiwoom-v29-live` `git status --porcelain --ignored` 출력 없음.
+    - `--watchdog-status` (`kiwoom-v29`): 종료 코드 `0`, `process.state="RUNNING"` (`pid=856251`), `healthy=true`, `incidents=[]`, `active_alerts=[]`, `db.open_orders=0`, `db.pending_alerts=0`, `watchdog_self.seq=5746`.
+    - 재시작 직후 기동 알림·2x2 메뉴 송신 및 무충돌 확인: `v29live.db` (`mode=ro`) `alerts` id=8(`created_at="2026-12-15T07:34:41+09:00"`, `status="SENT"`, `attempts=1`, `last_error=None`, `message_id="85"`, `keyboard=1`, `msg="v29 시작 (dryrun)\n상태: 정상"`), `v29live.log`(`2026-12-14 22:34:41,304` `[TG] v29 시작 (dryrun) | 상태: 정상`), `heartbeat` `phase="running"`, `telegram_poll.alive=true`(`last_error=null`), `alert_stats.total_failures=0`, `journalctl`·`events`·`v29live.log`에 재시작 후 HTTP 409 및 오류 0건(`getUpdates` 직접 호출 0회).
+    - 주문 0건·무간섭 확인: `v29live.db` (`mode=ro`) `orders` `0`건, `kv.link:475050` `null`, `kv.halts` 미등록, `heartbeat.open_orders=0`. `magicsplit-telegram.service` `active (running)` (`MainPID=789328`) 유지 및 `/home/hatch/magicsplit/keys`·`/home/hatch/magicsplit/data`·`/home/hatch/keys` mtime·소유·권한 무변경 확인.
+
+
 
 
 
