@@ -2212,3 +2212,22 @@ sudo -n systemctl start kiwoom-v29-live.service
 - **Muse에게 묻는 질문**:
   1. `account_no`는 `ka00001` 응답으로 채웠고 `account_label`은 비숫자 별칭 `"v29-separate"`로 임시 입력했습니다. 로그용 `account_label`을 이대로 사용할지, 다른 별칭을 원하시는지 확인 부탁드립니다.
   2. `risk.alert_fallback_webhook`과 `risk.watchdog_ping_url` 2건은 `dryrun` 단계 명시적 수용(accepted warnings)으로 기록했습니다. 향후 `mode=real` 전환 전 두 항목을 채울지, 별도 확인 정책으로 갈지 확인 부탁드립니다.
+
+### 6. 테스트 보강 및 전체 오프라인 회귀 시험 결과 (2단계, 2026-12-14)
+
+- **기준 커밋 및 작업 범위**: `3200807eae3d8da3a1b6c172498e183fc711587b` 기반 로컬 브랜치 `v29-item86-dryrun-tests`. 프로덕션 코드(`v29live/config.py`, `v29live/runner.py`) 무수정, `/opt/kiwoom-v29-live` 배포·서비스 재시작·`git push` 미실시, 실전·모의 API/주문/실계좌·비밀값 접근 없음.
+- **추가 테스트 파일**: `v29live/tests/test_item86_runtime_config.py` (18개 단위·통합 회귀 테스트)
+  - `ReadOnlyFallbackTests`: 읽기 전용 `etc`(`0555`/`0440`) 및 모의 `PermissionError`/`EACCES`/`EPERM`/`EROFS` 시 `<db_path>.runtime.json` 원자적 기록(`0600`, 임시파일 미잔류, `config.json` SHA-256 불변), 비읽기오류(`ENOSPC`) 재전파, `etc`·`runtime` 양쪽 쓰기 불가 시 `FILE_ERROR` 처리.
+  - `RestartAndPrecedenceTests`: 재시작(새 `C.load` + `Runner.start`) 후 `seed`·`core_ratio`·`added_symbols` 및 추가 종목 시드 변경 유지, 미체결(`pending`) 주문 중 지연 반영 후 재시작 유지, 관리자 `config.json` 수동 편집(`base` 불일치 시 수동 편집 우선), 미생성 `runtime` 상위 디렉터리 자동 생성.
+  - `WritableConfigCompatibilityTests`: 쓰기 가능 `config.json` 직접 기록 및 `runtime.json` 미생성, 쓰기 가능 전환 시 `runtime.json` 필드 정리 및 빈 파일 자동 삭제.
+  - `DefensiveLoadAndCheckTests`: `runtime.json` 누락·손상(빈 파일/잘못된 JSON/비객체/비어 있지 않은 잘못된 타입/범위 밖 값) 시 `ConfigError` 및 `--check` 종료 코드 `2`, `Runner.request` 중 `runtime.json` 손상 시 `FILE_ERROR` 방어, 부분 키(`{}`/`null`/스칼라/미등록 필드·종목/`exclude_symbols` 제외) 방어, 읽기 전용 `--check` 무쓰기 호환성 및 `validate()` 선행 실패 시 파일 미기록, `added_symbols` 중복 거부.
+- **검증 명령 및 결과**:
+  - Python 3.10 AST 전수 검사 (`v29live/**/*.py` 44개 파일): **`AST_OK count=44`**.
+  - `PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest v29live.tests.test_item86_runtime_config -v`: **`Ran 18 tests in 0.501s — OK`**.
+  - 전체 오프라인 테스트 (`PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v`): **`Ran 330 tests in 401.595s — OK (skipped=1)`**.
+    - 통과 `329`건, 실패 `0`건, 오류 `0`건, 건너뜀 `1`건(`test_475050_fills_byte_identical`: `'V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀'`).
+- **점검 중 확인한 경계 조건(프로덕션 코드 무수정, 보고용)**:
+  1. `v29live/config.py:_load_runtime` (`syms = data.get("symbols") or {}`, `added = data.get("added_symbols") or []`): `{"symbols": []}` 또는 `{"added_symbols": {}}`처럼 빈(falsy) 오타입 컨테이너가 들어온 경우, 비어 있지 않은 오타입(`["475050"]`, `{"069500": {}}`)과 달리 `ConfigError`를 내지 않고 빈 `{}` / `[]` 기본값으로 처리한다(크래시는 없으나 타입 검증 비대칭; `test_empty_wrong_type_runtime_containers_do_not_crash_load`로 현행 동작 고정).
+  2. `v29live/config.py:_effective_symbol_value` / `write_symbol_value`: 관리자가 `config.json`의 필드를 수동 편집(`base` 불일치 상태)한 직후 `runtime.json`이 남아 있는 상태에서 `C.write_symbol_value`를 직접 호출하면, 반환값 `old`가 `load()` 시 적용된 관리자 값이 아닌 기존 `runtime.json` 값을 돌려줄 수 있다(`Runner.request`는 `Trader`에서 `self.current()`를 읽으므로 영향 없음).
+  3. `v29live/config.py:_apply_runtime_overrides_data`: `added_symbols`에 들어 있던 종목이 이후 `config.json`의 `exclude_symbols`에 추가되면 `C.load()`는 예외 대신 해당 `added_symbols` 항목을 조용히 건너뛴다(`config.json` `symbols` 직접 기재 시에는 `ConfigError`).
+
