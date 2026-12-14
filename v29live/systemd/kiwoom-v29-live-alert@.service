@@ -8,11 +8,17 @@ Description=kiwoom v29 live unit failure alert (%i)
 
 [Service]
 Type=oneshot
-User=CHANGE_ME_USER
+User=kiwoom-v29
+Group=kiwoom-v29
 WorkingDirectory=/opt/kiwoom-v29-live
 Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 -X utf8 -m v29live.watchdog --config /etc/kiwoom-v29-live/config.json --notify-unit-failure %i
 TimeoutStartSec=60
+StateDirectory=kiwoom-v29-live
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/kiwoom-v29-live
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
+ProtectHome=true
+ProtectSystem=strict

@@ -1,4 +1,4 @@
-# 배포 대조 체크리스트 (item 70, item 72 에서 C1·C5·E5 보완, item 73 에서 C1·C5·E5·E6 보완, item 76·77 정정)
+# 배포 대조 체크리스트 (item 70, item 72·73 보완, item 76·77 정정, item 79·80 권한 분리·예시 동기화)
 
 이 문서는 **배포 준비용**이다. 이 문서를 만든 작업에서는 서버 적용·systemd 설치·enable·start·실전 주문을 하지 않았다.
 배포는 사람이 승인을 받은 뒤 한 줄씩 대조하며 진행한다. 칸이 하나라도 비면 배포하지 않는다.
@@ -16,7 +16,7 @@
 | A1 | 배포할 커밋 | 배포 경로에서 `git rev-parse HEAD` | 교차 검증을 통과했다고 보고된 커밋 해시와 **글자 하나까지** 같음 |
 | A2 | 작업 트리 깨끗함 | `git status --porcelain` | 출력 없음 (서버에서 손으로 고친 파일 없음) |
 | A3 | 시험 통과 | `python3 -X utf8 -m unittest discover -s v29live/tests -t .` | 실패 0 (서버 Python 3.10 에서 다시 실행) |
-| A4 | 유닛 파일이 저장소 것과 같음 | `diff v29live/systemd/<유닛> /etc/systemd/system/<유닛>` (경로·사용자 줄만 다름) | 매매·감시견·알림 유닛 3개 모두 |
+| A4 | 유닛 파일이 저장소 것과 같음 | `diff v29live/systemd/<유닛> /etc/systemd/system/<유닛>` | item 79 적용 서버(`/etc/systemd/system/kiwoom-v29-live*.service`)와 저장소 예시 3개 모두 일치 (환경별 변경 시 바뀐 줄만 차이) |
 
 ## B. 설정 (`/etc/kiwoom-v29-live/config.json` 등 배포 경로)
 
@@ -33,8 +33,8 @@
 | B9 | 대체 알림 **수신 확인** | `python3 -X utf8 -m v29live --config <설정> --fallback-test` → 대체 채널(사람 폰 등)에서 받은 코드를 `--fallback-confirm <코드>` | `--watchdog-status` 의 `fallback_receipt.ok=true`. "보냄"은 확인이 아니다: 사람이 받은 코드를 넣어야 한다. 웹훅 주소를 바꾸면 다시 |
 | B10 | 감시견 dead-man ping | `risk.watchdog_ping_url` | 외부 서비스(healthchecks 류)에 등록되어 있고, ping 끊김 알림이 사람에게 가는지 외부 서비스 쪽에서 시험 |
 | B11 | 감시견 상호 확인 | `risk.expect_watchdog` | 실전은 `null`(=true) 또는 `true` |
-| B12 | 키 파일 | `KIWOOM_APPKEY_FILE`/`KIWOOM_SECRETKEY_FILE`, 텔레그램 `token_file` | 파일이 있고 권한 600, 소유자 = 서비스 사용자. **내용은 출력하지 않는다** |
-| B13 | 텔레그램 설정 변경 제한 (item 76) | 예시 유닛 `ProtectSystem=full`·`/etc` 권한 | **초기 준비 단계 기본값: 텔레그램 설정 변경(시드·코어비율·종목 추가)을 쓰지 않고 승인된 사람이 서버 설정 파일을 직접 고친 뒤 `--check`·재시작** (`FILE_ERROR` 실패 가능, 실제 시스템 유닛은 별도 검증 필요) |
+| B12 | 키 파일 | `KIWOOM_APPKEY_FILE`/`KIWOOM_SECRETKEY_FILE`, 텔레그램 `token_file` | 파일이 있고 `/etc/kiwoom-v29-live/` 아래 `root:kiwoom-v29 0440`(또는 서비스 사용자 전용 `0600`), 매직스플릿 키와 분리. **내용은 출력하지 않는다** |
+| B13 | 텔레그램 설정 변경 차단 (item 79·80) | 유닛 `ProtectSystem=strict`·`/etc/kiwoom-v29-live` `root:kiwoom-v29` 소유(`0750`/`0640`) | **운영 규칙: 초기·운영 중 모두 텔레그램 설정 변경(시드·코어비율·종목 추가, `FILE_ERROR` 로 차단됨)을 사용하지 않고 승인된 사람이 `/etc/kiwoom-v29-live/config.json` 을 직접 수정한 뒤 `kiwoom-v29` 사용자로 `--check`·재시작** |
 
 ## C. 기존 자료 보존 (백업)
 
@@ -170,12 +170,12 @@ HALT 한다. 감시견 `CANCEL_UNCONFIRMED` 경보도 나가지 않는다(`cance
 | D1 | 유닛 3개 | `kiwoom-v29-live.service`(매매), `kiwoom-v29-live-watchdog.service`(감시견), `kiwoom-v29-live-alert@.service`(실패 알림) |
 | D2 | 감시견 독립 | 감시견 유닛에 매매 유닛을 향한 `Requires/BindsTo/PartOf` 없음 (시험 `TestSystemdUnitFiles`) |
 | D3 | 감시견 먼저 (item 77 정정) | 감시견 유닛(`kiwoom-v29-live-watchdog`)을 먼저 시작해 `systemctl status kiwoom-v29-live-watchdog` 가 `active (running)` 인 것을 확인한 뒤, 읽기 전용 `python3 -X utf8 -m v29live --config <설정> --watchdog-status` 로 `process.state=NOT_STARTED`(이전 정상 종료 heartbeat 가 남은 교체 배포면 `STOPPED_CLEAN`), `healthy=true`, `incidents=[]`, `watchdog_self.seq>=1`, `fallback_receipt.ok=true`, `deploy_warnings=[]`(종료 코드 0)을 확인하고 매매 유닛을 시작한다 (**상주 감시견 실행 중 `--watchdog-once` 금지**) |
-| D4 | `CHANGE_ME_USER`·경로 | 유닛의 사용자·`WorkingDirectory`·설정 경로를 서버에 맞게 바꿈 |
+| D4 | 전용 사용자·권한 분리 (item 79·80) | 유닛 3개 모두 `User=kiwoom-v29`, `Group=kiwoom-v29`, `WorkingDirectory=/opt/kiwoom-v29-live` (`root:root`), `StateDirectory=kiwoom-v29-live`, `StateDirectoryMode=0750`, `ReadWritePaths=/var/lib/kiwoom-v29-live`, `ProtectSystem=strict`, `ProtectHome=true`, `PYTHONDONTWRITEBYTECODE=1` |
 | D5 | 다른 유닛과 관계 | 서버에 이미 있는 다른 매매 유닛(매직스플릿 등)과 이름·종목·계좌·DB 가 겹치지 않음 |
 | D6 | OnFailure 동작 | item 71 격리 실측(systemd 249, 사용자 매니저): `Restart=` 자동 재시작(WatchdogSec 타임아웃·SIGKILL)에서는 OnFailure 가 **불리지 않음**, 곧바로 failed 가 되는 유닛에서는 불림. 감시견 자신의 중단은 유닛의 `ExecStopPost=… --notify-unit-stop %n` 이 알린다. 설치 뒤 시스템 유닛으로 같은 결과인지 확인 (시스템 매니저로는 미측정) |
 | D7 | WatchdogSec | 감시견이 멈추면 systemd 가 재시작하는지: 설치 뒤 `kill -STOP <감시견 pid>` 로 시험 (승인 필요) |
 | D8 | 시작 직후 상태·락 경합 확인 (item 76) | 매매 유닛 시작 직후 `systemctl status kiwoom-v29-live`, `systemctl status kiwoom-v29-live-watchdog`, `--watchdog-status` 를 **함께 확인**한다. 감시견의 짧은 락 점검(`_default_lock_held`)이나 직전 작업과 겹쳐 종료 코드 3 이 나면 `RestartPreventExitStatus=2 3` 때문에 자동 재시작되지 않는다(임시 환경 재현, 운영 유닛 미검증). 다른 매매 프로세스가 실행 중이 아님을 확인한 뒤 사람이 다시 시작하고 `active (running)` 을 재확인한다 |
-| D9 | 텔레그램 설정 변경 제한 (item 76) | 예시 유닛 `ProtectSystem=full`·`/etc` 쓰기 제한으로 텔레그램 시드·코어비율 변경·종목 추가가 `FILE_ERROR` 로 실패할 수 있다. **초기 준비 단계에서는 텔레그램 설정 변경을 사용하지 않고 승인된 사람이 설정 파일을 고친 뒤 `--check`·재시작**하는 방식을 기본값으로 한다. 실제 시스템 유닛에서의 쓰기 동작은 별도 검증 필요 |
+| D9 | 텔레그램 설정 변경 차단 (item 79·80) | 유닛 `ProtectSystem=strict` 와 `/etc/kiwoom-v29-live` `root` 소유(`0750`/`0640`)로 인해 텔레그램 시드·코어비율 변경·종목 추가는 `FILE_ERROR` 로 차단된다. **초기·운영 중 모두 텔레그램 설정 변경을 사용하지 않고 승인된 사람이 `/etc/kiwoom-v29-live/config.json` 을 직접 수정한 뒤 `kiwoom-v29` 사용자로 `--check`·재시작**하는 운영 규칙을 따른다 |
 
 ## E. 첫 실행 뒤 확인
 
@@ -195,4 +195,4 @@ HALT 한다. 감시견 `CANCEL_UNCONFIRMED` 경보도 나가지 않는다(`cance
 - **실제 키움(모의·실전) 주문 접수·부분체결·취소·취소 확인 수명주기**: 여전히 **미검증** (모의 자격증명 없음, 가짜 키움으로만 시험).
 - 키움 응답 필드명·오류 코드: 문서 기준, 서버 미확인 (REPORT §8).
 - **실제 외부 경보(텔레그램·대체 웹훅·dead-man ping)의 사람 수신**: 여전히 **미검증** (가짜 transport 와 127.0.0.1 loopback 으로만 시험). B9·B10 으로 사람이 직접 확인 필요.
-- **운영 systemd 동작**(시스템 매니저에서의 실제 설치·`Restart=`·`RestartPreventExitStatus=`·`WatchdogSec`·`OnFailure`·`ProtectSystem=full` 아래 `/etc` 설정 쓰기·감시견 락 경합): 여전히 **미검증** (파일 문법 `systemd-analyze verify`·사용자 매니저 격리 실측만).
+- **운영 systemd 동작**(시스템 매니저에서의 실제 기동·`Restart=`·`RestartPreventExitStatus=`·`WatchdogSec`·`OnFailure`·`ProtectSystem=strict`·`ProtectHome=true`·`StateDirectoryMode=0750`·감시견 락 경합): 여전히 **미검증** (파일 문법 `systemd-analyze verify`·사용자 매니저 격리 실측만).

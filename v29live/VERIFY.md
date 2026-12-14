@@ -1863,3 +1863,57 @@ sudo rm -r /opt/kiwoom-v29-live
 - **해소됨**: item 78 V2(배포 코드 `root` 소유 잠금), V5(유닛 `KIWOOM_APPKEY_FILE`·`KIWOOM_SECRETKEY_FILE` 경로 파일 실재).
 - **유지(시작 전 결정·확인 필요)**: item 78 V3(`quote_env=mock` + 실전 앱키 조합), V4(매직스플릿과 같은 앱키 공유 시 토큰 경합 위험), 빈 설정(`account_no`, 대체 웹훅, `watchdog_ping_url`, v29 전용 텔레그램 봇, `exclude_symbols`, `min_cash_reserve_krw`).
 - **미검증 유지**: 실제 외부 경보 사람 수신, 운영 systemd 실제 기동 동작(`ProtectSystem=strict`·`ProtectHome=true`·`StateDirectoryMode=0750`·`Restart=`·`WatchdogSec`·`OnFailure`·락 경합), 실제 키움 주문 수명주기(모의·실전).
+
+## item 80 — 475050 오프라인 replay 검증 + 문서·예시 동기화 (2026-12-14 KST, 1/2단계: 실행·갱신)
+
+기준 커밋 `81d940190f654764a3fac85ed55f136ea54b663e` (item 79 최종). `v29live/*.py` 와 `v29live/config.example.json` 은 수정하지 않았으며(`engine_v29.py` sha256 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`), `v29live/systemd/*` 와 문서(`DEPLOY.md`·`DEPLOY_CHECKLIST.md`·`VERIFY.md`)만 갱신하고 로컬 브랜치 `item80-impl` 에 커밋한다(독립 교차 검증 및 `main` push 는 2/2단계 워커가 수행).
+
+- **금지사항 준수 확인**: 서비스 시작·재시작·enable 0회, dryrun 시작 0회, 실전·모의 주문 0건, 토큰 발급 0건, `mode=real` 전환 없음, 매직스플릿 파일·키·DB 및 실서버 `/opt/kiwoom-v29-live`·`/etc/kiwoom-v29-live`·`/etc/systemd/system` 무변경, 비밀값·토큰·계좌번호 열람/기록 0건, `git push` 미실시.
+
+### 1. 475050 CSV 기반 오프라인 `replay.py` 실행 (`unshare -rn` 네트워크 차단)
+
+- **CSV 입력**: `/home/hatch/v29-domestic3/data/475050_1min_2024-2026_raw.csv`
+  - sha256: `53fcb1b95928c0681ff26e8b4b073edcb26203a1190218ca1e00d7185aae992f`
+  - 규모·기간: 전체 `268,591`줄(헤더 제외 `268,590`행), `689`거래일(`2024-01-30` ~ `2026-11-30`), 거래량>0 정규장 봉 `210,641`개.
+- **실행 조건**: `unshare -rn` 네트워크 네임스페이스 격리(외부 NIC·라우팅 0, 주문 0건, 토큰 발급 0건), 종목 `475050`, 시드 `1,000,000`원, 코어 비율 `19%` (`0.19`), 시장 `KOSPI`, `--etf`, 임시 출력 디렉터리(`mktemp -d`, 종료 시 정리).
+- **1) `replay.py` CLI 직접 실행 결과** (`f_lock=True` 기본값 — `replay.py:53` 이 `f_lock` 인자를 넘기지 않아 `Cfg` 기본 `True` 적용, `--end 9999-12-31`, 무배당):
+  - 명령: `unshare -rn ... python3.10 -X utf8 -m v29live.replay --csv /home/hatch/v29-domestic3/data/475050_1min_2024-2026_raw.csv --code 475050 --seed 1000000 --ratio 0.19 --market KOSPI --etf --out "$TMPD/fills_cli.csv"`
+  - stdout: `{"buy": 100, "sell": 73, "shares": 73, "layers": 7, "core": 0, "reserve": 149309, "vault": 309778}` (`fills_cli.csv` `174`줄 = 헤더 + `173`체결)
+  - `v29.metrics(e)`: 최종 자산 `1,086,522.07원`, 최종 수익률 **`+8.65%`** (`0.0865220675`), CAGR `+2.97%`, 일별 종가 MDD **`33.24%`** (`0.3323696656`, `2025-08-11` ~ `2026-11-04`, 분봉 기준 `mdd_min=34.07%`), 총 체결 **`173`건** (매수 **`100`**건 / 매도 **`73`**건, 완결 거래 `92`건, `f_events=3`건).
+- **2) 실전 설정 동일 조건(`f_lock=False`, `trader.make_cfg` 기준) 오프라인 replay 대조**:
+  - 실전 프로그램(`trader.make_cfg`)은 F 1년 잠금을 쓰지 않으므로(`f_lock=False`), 같은 CSV·시드 `1,000,000원`·코어 `19%` 로 `replay.replay(..., Cfg(..., f_lock=False))` 도 함께 측정했다 (`replay.py` 코드는 미수정).
+  - 무배당(`689`일 `2024-01-30` ~ `2026-11-30`): 최종 자산 `1,266,535.61원`, 최종 수익률 **`+26.65%`** (`0.2665356055`), CAGR `+8.70%`, 일별 종가 MDD **`32.31%`** (`0.3231126458`, `2026-02-23` ~ `2026-11-04`, 분봉 기준 `mdd_min=34.04%`), 총 체결 **`693`건** (매수 **`383`**건 / 매도 **`310`**건, 완결 거래 `362`건, `f_events=0`건, 종료 보유 `109`주 @`8,595`원, 코어 `285,512원` / 예비 `0원` / 금고 `44,169원`).
+  - `symbols.json` 분배금(`2025-04-29=5`, `2026-04-29=60`) 포함 시: 최종 자산 `1,271,835.61원`, 최종 수익률 **`+27.18%`** (`0.2718356055`), 일별 종가 MDD **`31.95%`** (`0.3194554403`, 분봉 기준 `mdd_min=33.67%`), 분배금 `5,300원`, 체결 수 동일 `693`건(매수 `383` / 매도 `310`).
+
+### 2. `DEPLOY.md` · `DEPLOY_CHECKLIST.md` · `v29live/systemd/*` item 79 상태 동기화
+
+- `v29live/systemd/kiwoom-v29-live.service`, `kiwoom-v29-live-watchdog.service`, `kiwoom-v29-live-alert@.service` 3개 예시 유닛을 item 79 실배포(`/etc/systemd/system/kiwoom-v29*`)와 1:1 일치시켰다 (`diff -u` 출력 없음):
+  - `User=kiwoom-v29`, `Group=kiwoom-v29`, `Environment=PYTHONDONTWRITEBYTECODE=1`, `StateDirectory=kiwoom-v29-live`, `StateDirectoryMode=0750`, `ReadWritePaths=/var/lib/kiwoom-v29-live`, `ProtectHome=true`, `ProtectSystem=strict`.
+  - 갱신 sha256: `kiwoom-v29-live.service`=`f5c3da38e462365b5f80fd2e23d6d517673b52ed53f884d3cce29b2f9d994d5f`, `kiwoom-v29-live-watchdog.service`=`6536ed51e19e16b413eb582b4a2b6f490fde8d0f3cde451eb9d2636f788c8552`, `kiwoom-v29-live-alert@.service`=`44f7a509e380e459a60f099cccb9413838ca220f492ab68fd60d56e7cb11a987`.
+- `v29live/DEPLOY.md` 및 `v29live/DEPLOY_CHECKLIST.md` 갱신:
+  - `1.1`·`1.2` 대조 명령과 sha256 표(22개 파일 모두 검증 script `ALL 22 SHA256 OK`), `/opt/kiwoom-v29-live` (`root:root` 읽기·실행 전용), `/etc/kiwoom-v29-live/{config.json,appkey.txt,secretkey.txt}` (`root:kiwoom-v29 0750/0640/0440`), `/var/lib/kiwoom-v29-live` (`0750`) 반영.
+  - **운영 규칙 명시**: `/etc`가 읽기 전용(`ProtectSystem=strict` + `root` 소유 `/etc/kiwoom-v29-live`)이므로 텔레그램에서 시드·코어비율·종목 변경(`FILE_ERROR`)이 차단되며, 초기·운영 중 모든 설정 변경은 승인된 사람이 `/etc/kiwoom-v29-live/config.json` 을 직접 수정한 뒤 `kiwoom-v29` 사용자로 `--check` 검증 후 서비스를 재시작해야 함을 `DEPLOY.md` 5절·7절 R12·9절과 `DEPLOY_CHECKLIST.md` B13·D9 에 명확히 기록했다.
+
+### 3. 문법·유닛 검증 및 Python 3.10 테스트 결과 (실전/모의 주문 0건)
+
+- **Python 3.10 AST + `py_compile`** (`v29live/**/*.py` 43개 파일, 임시 출력 폴더): `AST_AND_PYCOMPILE_OK files=43` (오류 0).
+- **`systemd-analyze verify`** (`v29live/systemd/kiwoom-v29-live.service`, `v29live/systemd/kiwoom-v29-live-watchdog.service`): 종료 0, kiwoom 유닛 경고·오류 없음(타 시스템 유닛 읽기 권한 경고·무관한 `snapd.service` 경고만 출력).
+- **실제 475050 데이터 재현 시험** (`unshare -rn`, `V29_REPRO_CSV=/home/hatch/v29-domestic3/data/475050_1min_2024-2026_raw.csv`, `V29_REPRO_FILLS=/home/hatch/v29-domestic3/out/fills_475050.csv`):
+  ```text
+  PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest v29live.tests.test_engine_repro -v
+  -> Ran 9 tests in 76.181s / OK (test_475050_fills_byte_identical 포함 9건 전부 통과)
+  ```
+- **전체 가짜 키움 테스트 스위트** (비특권 `hatch` 실행, 가짜 키움 + `127.0.0.1` loopback, 실전/모의 주문 0건):
+  ```text
+  PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v
+  ...
+  Ran 312 tests in 398.537s
+
+  OK (skipped=1)
+  ```
+  - `skipped=1` 은 `test_475050_fills_byte_identical (v29live.tests.test_engine_repro.RealDataRepro) ... skipped 'V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀'` 으로, 바로 위 `V29_REPRO_CSV` 실행에서 별도 9/9 통과를 확인했다.
+  - 참고(`unshare -rn` 전체 실행 기록): `unshare -rn` 내부는 UID 0 으로 매핑되어 `POSIX non-root only` 3건이 추가 건너뛰기 되고(`skipped=4`), `test_shared_lock_contention_and_alert_retry_query_decoupling` 에서 `watcher.py` 가 주문을 DB `DONE` 처리한 직후 `finally` 의 `in_flight_codes.discard` 직전 순간 `heartbeat_payload()` 를 읽는 기존 테스트 타이밍 경합이 1회 관측됐다(`AssertionError: '069500' unexpectedly found in ['069500', '475050']`, `421.069s`). 동일 테스트 단독 재실행(`1.185s OK`) 및 이어진 비특권 전체 312건 실행(`398.537s OK (skipped=1)`)에서는 정상 통과했다(코드 `.py` 무수정 원칙에 따라 테스트 코드는 바꾸지 않았다).
+
+### 미검증 유지
+
+- 실제 외부 경보(텔레그램·대체 웹훅·dead-man ping)의 사람 수신, 운영 systemd 실제 기동 동작(`ProtectSystem=strict`·`ProtectHome=true`·`StateDirectoryMode=0750`·`Restart=`·`WatchdogSec`·`OnFailure`·락 경합), 실제 키움 주문 수명주기(모의·실전)는 여전히 **미검증**이다.
