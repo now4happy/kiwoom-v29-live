@@ -237,8 +237,13 @@ class Client:
             if force and failed_token is not None and self.token and self.token != failed_token:
                 return self.token
             appkey, secret = self._keys()
-            data, _ = self._send(TOKEN_PATH, {"grant_type": "client_credentials", "appkey": appkey,
-                                              "secretkey": secret}, {"api-id": "au10001"})
+            try:
+                data, _ = self._send(TOKEN_PATH, {"grant_type": "client_credentials", "appkey": appkey,
+                                                  "secretkey": secret}, {"api-id": "au10001"})
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as e:
+                raise KiwoomError("토큰 발급 오류: %s: %s" % (type(e).__name__, getattr(e, "reason", e))) from None
+            if not isinstance(data, dict):
+                raise KiwoomError("토큰 발급 응답 형식 오류")
             tok = data.get("token")
             if not tok:
                 raise KiwoomError("토큰 발급 실패: return_code=%s %s" % (data.get("return_code"), data.get("return_msg")))
@@ -263,14 +268,16 @@ class Client:
             raise KiwoomError("주문은 query 로 보낼 수 없음")
         last = None
         renewed = False
-        for i in range(self.retries):
+        i = 0
+        while i < self.retries:
             tok = self.ensure_token()
             headers = {"authorization": "Bearer " + tok, "api-id": api_id, **(extra or {})}
             try:
                 data, h = self._send(APIS[api_id], body, headers)
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as e:
                 last = "%s: %s" % (type(e).__name__, getattr(e, "reason", e))
-                self._sleep(1.0 * (i + 1))
+                i += 1
+                self._sleep(1.0 * i)
                 continue
             if str(data.get("return_code")) == "0":
                 return data, h
@@ -404,7 +411,10 @@ class Client:
 
     # ---- 주문(재시도 없음) ----
     def _order(self, api_id, body):
-        tok = self.ensure_token()
+        try:
+            tok = self.ensure_token()
+        except KiwoomError as e:
+            raise OrderRejected("%s 토큰 발급 실패(접수 안 됨): %s" % (api_id, e)) from None
         headers = {"authorization": "Bearer " + tok, "api-id": api_id}
         try:
             data, _ = self._send(APIS[api_id], body, headers)

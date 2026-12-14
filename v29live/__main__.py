@@ -4,7 +4,9 @@
 """
 import argparse
 import logging
+import signal
 import sys
+import threading
 
 from . import config as C
 from .lock import AlreadyRunning, SingleInstance
@@ -80,7 +82,17 @@ def main(argv=None):
         from .runner import Runner, build_client
         log = logging.getLogger("v29live")
         client = build_client(cfg, lambda lv, m: getattr(log, lv)(m))
-        Runner(cfg, client=client).run_forever()
+        runner = Runner(cfg, client=client)
+        prev_term = None
+        can_sig = hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
+        if can_sig:
+            prev_term = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, lambda _s, _f: runner.request_stop())
+        try:
+            runner.run_forever()
+        finally:
+            if can_sig:
+                signal.signal(signal.SIGTERM, prev_term)
     except KeyboardInterrupt:
         return 0
     finally:
