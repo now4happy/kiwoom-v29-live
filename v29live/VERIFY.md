@@ -2410,6 +2410,31 @@ sudo -n systemctl start kiwoom-v29-live.service
 5. **`account_label` 최종 확정**: 현재 임시 별칭 `"v29-separate"`를 그대로 사용할지 다른 별칭을 원하시는지 확인 부탁드립니다.
 6. **실제 키움 주문 수명주기 첫 관측**: 별도 모의투자 계좌가 없어 `kt10000`/`kt10001`/`kt10003`/`ka10075`/`ka10076`/`kt00007`/`kt00018` 실서버 응답 필드 정합성은 `mode=real` 첫 소액(1층 114,000원) 주문 시 최초로 검증됩니다(불일치 시 `broker`·`startup_check`가 즉시 `HALT`로 방어).
 
+---
+
+### 6. item 88 2단계 회귀 테스트 및 전체 오프라인 시험 결과 (2026-12-14)
+
+- **기준 커밋**: `63a0621da6fdfe26d053d092ff64335eed3d7efa` (1단계 `item-88-v29-live` 브랜치)
+- **작업 브랜치**: `kiwoom-v29-item88-regression` (프로덕션 `.py` 파일·`engine_v29.py` 무수정, `/opt/kiwoom-v29-live`·systemd·`git push` 미실행)
+- **추가된 오프라인 회귀 테스트**: [`v29live/tests/test_item88_regression.py`](file:///home/hatch/orca/workspaces/kiwoom-v29-live/guppy/v29live/tests/test_item88_regression.py) (4개 테스트 클래스, 23개 단위·통합·서브프로세스 테스트 — 모두 임시 디렉터리·가짜 객체만 사용하며 실전/모의 API 호출·주문 0건):
+  1. `TestKiwoomClientTokenRecovery` (7건): `ensure_token()` 전송/HTTP/JSON/비-dict/빈 토큰 오류 → `KiwoomError` 변환, 잘못된 `expires_dt` 1시간 폴백·만료 전 재사용, 동시 `force=True` 재발급 1회 직렬화(`failed_token`), `query()` 마지막 재시도(`i == retries - 1`) 토큰 오류(8005) 시 재발급 후 1회 재시도 및 반복 토큰 오류 시 무한루프 방지, `_order()`/`limit_order()` 및 `Broker.send()` 직전 토큰 실패 시 `OrderRejected` 변환(주문 API 미호출·`REJECTED` 종료·`HALT`/`SENDING` 잔류 없음), `Runner` 시세 폴링 중 토큰 오류 시 영구 `HALT` 없이 `errors` 카운트 후 복구.
+  2. `TestRunnerCloseDayAndDbErrorDefense` (5건): `Runner.__init__` `self.alerts = None` 선초기화 및 `log()` 가드, `close_day(throttle=True)` 미체결 정산 시 `increment_checks=False` 및 `watch_interval_s` 스로틀링(`throttle=False` 즉시 정산·`DONE` 시 마감 완료), `close_day()` 중 `KiwoomError`·`sqlite3.OperationalError`(조회·정리·저장) 발생 시 크래시 없이 경고 기록·재시도 예약, `_poll_one_symbol_quote` 연속 API 오류·`pause()` 중 DB 잠금(`sqlite3.OperationalError`) 시 `_unpersisted_pause` 메모리 차단·`trading_on()=False`·`block_reason()` 차단·오류 알림 발송 및 `persist_halts()` 지연 저장.
+  3. `TestMainRunForeverAndSigterm` (7건): `run_forever()` 중 `tick_quotes` 예외 발생 시 에러 로그·알림 기록 후 루프 지속 및 `clean_shutdown=True` 종료, 치명적 예외(`start()` 실패) 시 `clean_shutdown=False` 하트비트 기록, `KeyboardInterrupt` 시 `clean_shutdown=True` 종료, `__main__.main()` `SIGTERM` 핸들러 종료 코드 `0`·기존 핸들러 복원·락 해제, 실제 서브프로세스(`python3.10 -X utf8 -m v29live`) `phase="running"`/`seq>=1` 기동 후 `SIGTERM` 수신 시 종료 코드 `0`·`clean_shutdown=True`·락 재획득 확인, 서브프로세스 치명적 크래시 시 0이 아닌 종료 코드·`clean_shutdown=False`, `__main__.main()` 설정/실전차단(`2`)·락 점유(`3`) 종료 코드 확인.
+  4. `TestItem88CoreSpecAndHolidayRegressions` (4건): `engine_v29.py` SHA-256(`b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`) 및 전략 상수(`RATCHET`, `cutoff=840`, `ratio=0.19`, `f_lock=False`) 불변, 개장 7분 쉴드·데드존(±1.00% 미매매)·0주 14:00 이후 진입 차단(`ENTRY`), T4 5단 래칫(`RATCHET`)·`+6.00%` `CAP6` 매도, 휴장일(전 거래일 봉만 수신) 일자 미개시(`day_open=False`, `di=-1`, `curve=[]`, `errors=0`).
+- **Python 3.10 AST 전수 검사**:
+  - `PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -c '...ast.parse(..., feature_version=(3,10))'` (`v29live/**/*.py` 46개 파일): **`AST_OK count=46`**.
+- **전체 오프라인 `unittest` 실행 결과**:
+  - 명령: `PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v`
+  - 결과: **`Ran 363 tests in 400.190s — OK (skipped=1)`** (총 363건: 통과 362건, 실패 0건, 오류 0건, 건너뜀 1건).
+  - 건너뜀 1건 사유: `v29live.tests.test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` (`V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀`).
+- **관찰된 경계·결함 보고 (프로덕션 `.py` 무수정 원칙에 따라 코드 미변경, 3단계/후속 확인 권장)**:
+  1. **`Runner.start_background()`의 조기 `SIGTERM` 덮어쓰기 경합 (`v29live/runner.py:1211`, `__main__.py:88-92`)**: `__main__.py`가 `runner.run_forever()` 호출 전에 `SIGTERM` 핸들러(`runner.request_stop()`)를 등록하지만, `run_forever()`는 `self.start()`(네트워크 `startup_check`·`write_heartbeat(phase="starting")` 포함) 완료 후 `self.start_background()`를 호출하고, `start_background()` 첫 줄(`L1211`)에서 무조건 `self._stop_event.clear()`를 실행한다. 따라서 `Runner.start()` 진행 중에 `SIGTERM`이 도착하면 `request_stop()`으로 세팅된 `_stop_event`가 `start_background()`에서 초기화되어 종료 신호가 무시된다(`start_background()`가 기동 완료된 `phase="running"`, `seq>=1` 이후 수신 시에는 정상 종료).
+  2. **`Runner.close_day()`의 `t.end_day()` 선행 후 `save()` DB 실패 시 재시도 누락 (`v29live/runner.py:841-846`)**: `t.end_day()`가 먼저 `t.day_open = False`와 `e.curve` 추가를 수행한 뒤 `self.save(code, None)`를 호출하므로, `save()`가 `sqlite3.Error`로 실패하면 같은 프로세스 내 후속 `close_day()`가 `if not t.day_open: continue`로 건너뛰어 당일 `curve` 저장이 지연된다(재기동·다음 거래일 `process()`에서는 `t.e.day != today` 분기로 재처리됨). 또한 `close_day()`의 DB/Kiwoom 오류는 `warning`(`notify=None`)으로 기록되어 텔레그램 직접 발송 없이 로거/`events`·`DbHealth` 하트비트로만 남는다.
+  3. **`Runner.close_day()`의 `LedgerError` 미포착 (`v29live/runner.py:833`)**: `_poll_one_symbol_quote`와 달리 `close_day()` 내 `apply_order_result`에서 `LedgerError`가 발생하면 `run_forever` 루프 예외 방어로 올라가 오류 알림은 나가지만 해당 종목을 자동 `halt()`하지는 않는다.
+  4. **`kiwoom_client.py` `query()`의 비-dict 응답 가드 부재 (`v29live/kiwoom_client.py:282-284`)**: `ensure_token()`에는 `isinstance(data, dict)` 검사가 추가되었으나 `query()`는 `_send()` 반환 `data`가 dict임을 가정하고 `data.get(...)`을 직접 호출한다.
+  5. **기존 테스트 타이밍 메모 (`test_independent_monitoring.py:1324-1328`)**: `test_restart_during_outage_restores_deadlines_and_recovers`는 단독 실행(`3.100s`)과 최종 전체 363건 실행 모두 통과했으나, CPU 부하가 높은 환경에서는 `CODE in recovered.halts()`(`_unpersisted_halts` 선반영) 직후 `halt()`가 `alerts` 행을 적재하기 전에 `pending_count == 0`을 검사할 여지가 있다.
+
+
 
 
 
