@@ -2283,4 +2283,23 @@ sudo -n systemctl start kiwoom-v29-live.service
     - `test_telegram` + `test_item86_runtime_config` + `test_safety`: `Ran 73 tests — 72 OK, 1 FAIL` (`test_telegram.Menu.test_start_shows_fixed_2x2_keyboard` 1건만 기존 2x2 키보드 라벨 `"🚀 시스템 업데이트"` 단언으로 인해 예상대로 실패, 2단계 테스트 워커가 메뉴 변경에 맞춰 갱신 필요).
   - 격리 임시 디렉터리(`etc` `0555`, `config.json` `0440`, 가짜 `ka10001`/`ka10100` 포함) 스모크 검증: 2x2 키보드 교체, 잘못된 형식·`/cancel`·중복·조회 실패 안전 처리, 일반/매직스플릿 제외 종목(`exclude_symbols`) 안내·확인 후 `<db_path>.runtime.json` 저장, 재시작 전/후 종목별 시드 변경, `--check` 종료 `0` 및 재시작 후 정상 틱 처리를 확인(`ITEM87_SMOKE_OK`).
 
+### item 87 테스트 보강·갱신 및 전체 오프라인 시험 (2단계 테스트 워커, 2026-12-14)
+
+- **기준 커밋**: `a441037e554a4874f5e4ed2514f99d102287982d` (`v29-telegram-menu-item87`)
+- **작업 브랜치**: `kiwoom-telegram-menu-tests` (`v29live/tests/*` 및 `v29live/VERIFY.md`만 수정·커밋, 프로덕션 `.py` 무변경, 배포·서비스 재시작·`git push` 미실행)
+- **수정/추가된 테스트**:
+  1. `v29live/tests/test_telegram.py`:
+     - `Menu.test_start_shows_fixed_2x2_keyboard`: 하단 고정 2x2 키보드 레이아웃(`🔫 스나이퍼 레이더 | 🔄 잔고 동기화`, `⚙️ 전술 제어반 | ➕ 종목 추가`) 및 `"🚀 시스템 업데이트"` 제거 검증으로 갱신.
+     - `Menu.test_radar_balance_update_list`: `/system`·`/info` 및 구 키보드 호환 `"🚀 시스템 업데이트"`의 무호출 상태 안내와 하단 `"➕ 종목 추가"` → `/cancel` 흐름 검증 추가.
+  2. `v29live/tests/test_item87_telegram_menu.py` (신규 10개 시험):
+     - `TestMenuLayoutAndAddPrompt` (`test_bottom_keyboard_has_add_symbol_and_no_system_update`, `test_add_prompt_invalid_input_and_cancel_flows`, `test_add_input_and_confirm_timeouts`): 하단/인라인 `"➕ 종목 추가"` 6자리 입력 안내, 오입력 안내·대기 유지, `/cancel` 및 `❌ 취소` 취소, 입력/확인 만료 검증.
+     - `TestSymbolQuoteLookupAndAdd` (`test_six_digit_code_lookup_etf_and_kosdaq_stock_via_ka10001_ka10100`, `test_quote_lookup_failure_and_minute_bar_fallback_are_safe`, `test_duplicate_active_and_pending_symbol_rejected_without_duplication`): `ka10001`/`ka10100` 모의 조회(ETF·KOSDAQ·부호 포함 현재가), 시세 조회 실패·현재가 공란·분봉(`ka10080`) 폴백·`dryrun` 방어, 실행 중/재시작 대기 중복 종목 차단 검증.
+     - `TestExcludedSymbolConfirmAllow` (`test_excluded_symbol_shows_warning_confirm_and_cancel_does_not_add`, `test_excluded_symbol_confirmed_saves_allow_excluded_and_survives_restart`, `test_unconfirmed_excluded_symbol_without_allow_excluded_still_refused`): [정정] `exclude_symbols` 종목 입력 시 `"⚠️ 매직스플릿 종목입니다. 그래도 추가할까요?"` 안내·거절 시 미추가·확인 시 `allow_excluded=True` 저장 및 재시작(Config 재로드) 후 매매 대상 유지·미확인 항목 거부 규칙 보존 검증.
+     - `TestReadOnlyRuntimeAddedAndPerSymbolSeed` (`test_readonly_etc_add_and_excluded_and_per_symbol_seed_survive_restarts`): 읽기 전용 `/etc`(`0555`/`0440`) 환경에서 `<db_path>.runtime.json` 저장·추가 직후/전술 제어반/재시작 후 종목별 시드 조절 및 다회 재시작 유지 검증.
+- **검증 결과**:
+  - Python 3.10 AST 전수 검사(`v29live/**/*.py` 45개 파일): `AST_OK count=45`.
+  - 전체 오프라인 unittest (`PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v`): `Ran 340 tests in 609.644s — OK (skipped=1)` (실패 0건, 오류 0건; 건너뜀 1건: `test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` — `V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀`).
+  - 경계/결함 점검: 1단계 구현(`a441037e554a4874f5e4ed2514f99d102287982d`)에서 기능 결함 미발견(모든 시험 통과). 단, `FakeKiwoom` 기본 클래스는 `ka10001`/`ka10100` 미정의로 `Client.stock_info()` 호출 시 분봉 폴백 경로를 타므로, `test_item87_telegram_menu.py`의 `QuoteFakeKiwoom`으로 `ka10001`/`ka10100` 응답 및 오류 경로를 별도 검증했다.
+
+
 

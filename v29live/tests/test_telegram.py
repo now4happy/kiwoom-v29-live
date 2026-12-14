@@ -74,8 +74,10 @@ class Base(unittest.TestCase):
 class Menu(Base):
     def test_start_shows_fixed_2x2_keyboard(self):
         kb = self.tg.sent[0]["reply_markup"]["keyboard"]
-        self.assertEqual([[b["text"] for b in row] for row in kb],
-                         [["🔫 스나이퍼 레이더", "🔄 잔고 동기화"], ["⚙️ 전술 제어반", "🚀 시스템 업데이트"]])
+        rows = [[b["text"] for b in row] for row in kb]
+        self.assertEqual(rows, [["🔫 스나이퍼 레이더", "🔄 잔고 동기화"], ["⚙️ 전술 제어반", "➕ 종목 추가"]])
+        flat = [text for row in rows for text in row]
+        self.assertNotIn("🚀 시스템 업데이트", flat)
         self.assertTrue(self.tg.sent[0]["reply_markup"]["is_persistent"])
 
     def test_panel_buttons_show_state(self):
@@ -105,9 +107,14 @@ class Menu(Base):
         for w in ("보유", "평균단가", "코어 현금", "40% 현금", "예수금", "키움 보유 0주 / DB 0주 일치"):
             self.assertIn(w, t)
         n = len(self.fake.calls)
-        self.msg("🚀 시스템 업데이트")
-        self.assertIn("코드 실행·업데이트·배포를 하지 않습니다", self.tg.last()["text"])
-        self.assertEqual(len(self.fake.calls), n)            # 업데이트 버튼은 아무 호출도 하지 않음
+        for cmd in ("/system", "/info", "🚀 시스템 업데이트"):
+            self.msg(cmd)
+            self.assertIn("코드 실행·업데이트·배포를 하지 않습니다", self.tg.last()["text"])
+        self.assertEqual(len(self.fake.calls), n)            # 시스템 조회 명령은 아무 API 호출도 하지 않음
+        self.msg("➕ 종목 추가")
+        self.assertIn("6자리 종목번호를 입력하세요", self.tg.last()["text"])
+        self.msg("/cancel")
+        self.assertIn("취소", self.tg.last()["text"])
         self.press("list")
         self.assertIn("475050", self.tg.last()["text"])
 
