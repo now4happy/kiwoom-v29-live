@@ -2231,3 +2231,27 @@ sudo -n systemctl start kiwoom-v29-live.service
   2. `v29live/config.py:_effective_symbol_value` / `write_symbol_value`: 관리자가 `config.json`의 필드를 수동 편집(`base` 불일치 상태)한 직후 `runtime.json`이 남아 있는 상태에서 `C.write_symbol_value`를 직접 호출하면, 반환값 `old`가 `load()` 시 적용된 관리자 값이 아닌 기존 `runtime.json` 값을 돌려줄 수 있다(`Runner.request`는 `Trader`에서 `self.current()`를 읽으므로 영향 없음).
   3. `v29live/config.py:_apply_runtime_overrides_data`: `added_symbols`에 들어 있던 종목이 이후 `config.json`의 `exclude_symbols`에 추가되면 `C.load()`는 예외 대신 해당 `added_symbols` 항목을 조용히 건너뛴다(`config.json` `symbols` 직접 기재 시에는 `ConfigError`).
 
+### 7. 독립 교차 검증, `/opt` 배포·서비스 재시작 확인 및 `main` push (3단계, 2026-12-14)
+
+- **판정: `VERDICT: PASS`** (실전·모의 주문 0건, 텔레그램 `getUpdates` 직접 호출 0회, 비밀값·계좌번호·원시 `chat_id`·실계좌 원화 잔고 미기재).
+- **1) 원격 계보·변경 파일 검증**:
+  - SSH 배포키로 `git@github.com:now4happy/kiwoom-v29-live.git` `main`을 fetch한 `FETCH_HEAD`(`d9f7468f8f1c6e09d07365a5319e27efc42bf5f2`)에서 `3200807eae3d8da3a1b6c172498e183fc711587b` → `501dfe82c59b3b4dba8f96f738db1017d54c55c2`까지의 fast-forward 계보를 확인했다.
+  - `git diff --stat d9f7468..501dfe8` 결과 변경 파일은 `v29live/config.py`, `v29live/runner.py`, `v29live/tests/test_item86_runtime_config.py`, `v29live/VERIFY.md` 4개뿐임을 확인했다.
+- **2) 코드·테스트·보안 독립 감사**:
+  - `config.py`·`runner.py` 검토: 읽기 전용 `/etc` 오류(`PermissionError`/`EACCES`/`EPERM`/`EROFS`) 시에만 `<db_path>.runtime.json`으로 원자적 폴백 저장하고, `load()`는 쓰기 없이 오버라이드·`validate()`만 수행하며, `base` 비교로 관리자 `config.json` 수동 편집이 우선함을 확인했다.
+  - 2단계 워커가 기록한 경계 조건 3건(빈 오타입 컨테이너 `{}`/`[]` 기본값 처리, 수동 편집 직후 `write_symbol_value` 직접 호출 시 반환 `old` 값 차이, `exclude_symbols` 추가 시 런타임 `added_symbols` 조용한 건너뜀)은 모두 실운영 및 `dryrun` 차단 결함이 아님을 확인했다(비차단).
+  - Diff 보안 패턴 스캔 결과 봇 토큰·IPv4·홈 경로·계좌번호·원시 `chat_id`·실계좌 원화 잔고 노출 0건 확인.
+  - Python 3.10 AST 검사(`v29live/**/*.py` 44개 파일 `AST_OK count=44`) 및 전체 오프라인 unittest(`PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v`) 직접 재실행 결과: **`Ran 330 tests in 402.352s — OK (skipped=1)`**(통과 `329`건, 건너뜀 `1`건 `test_475050_fills_byte_identical`, 실패 `0`건, 오류 `0`건).
+- **3) `/opt/kiwoom-v29-live` 배포 및 유닛·권한 대조**:
+  - 두 서비스 정지 후 `/opt/kiwoom-v29-live`를 검증 커밋 `501dfe82c59b3b4dba8f96f738db1017d54c55c2`로 체크아웃하고 기존 `__pycache__`를 정리한 뒤 `root:root` 소유·`go-w,a+rX`(디렉터리 `0755`, 파일 `0644`) 권한으로 배포했다(`kiwoom-v29` 읽기·실행 가능, 쓰기 거부 확인).
+  - `/opt/kiwoom-v29-live/v29live/*.py` 18개 파일 SHA-256이 `501dfe8`과 전수 일치함을 확인했다(`config.py` `e9b6001af6859483f7ba7c7f7ef740d860e28bed9578495099db14aa75be027f`, `runner.py` `006e061a8448bd01f148c0ab1d55f0b1025c12f17d3e84407007b9ad8872407d`, `engine_v29.py` `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`).
+  - `/etc/systemd/system/kiwoom-v29-live{,-watchdog,-alert@}.service` 3개 유닛이 `/opt/kiwoom-v29-live/v29live/systemd/*`와 `diff -u` 0차이로 일치함을 확인했다.
+- **4) `--check` 및 서비스 재시작 직후 상태 확인**:
+  - `kiwoom-v29` 권한 `--check`: 종료 코드 `0`, `mode=dryrun`, `real_confirm` 비활성(`""`), `unknown_order_link="halt"`, `quote_env="real"`, `account_no` 10자리 숫자·`account_label="v29-separate"` 입력 확인(값 미출력), `min_cash_reserve_krw=500000`, 수용된 경고 2건(`risk.alert_fallback_webhook`, `risk.watchdog_ping_url`).
+  - `DEPLOY.md` / `DEPLOY_CHECKLIST.md` D3 순서로 `kiwoom-v29-live-watchdog.service` 선기동 후 `kiwoom-v29-live.service`를 기동했다:
+    - 두 유닛 모두 `enabled` / `active (running)` (`watchdog` `Main PID: 758450`, `trader` `Main PID: 758464`), 서비스 기동 후에도 `/opt/kiwoom-v29-live` `git status --porcelain --ignored` 출력 없음.
+    - `--watchdog-status` (`kiwoom-v29`): 종료 코드 `0`, `process.state="RUNNING"` (`pid=758464`), `healthy=true`, `incidents=[]`, `active_alerts=[]`, `db.open_orders=0`, `watchdog_self.seq=651`.
+    - `journalctl`·`v29live.log`·DB(`mode=ro`): 재시작 직후 기동 알림 `v29 시작 (dryrun)\n상태: 정상` (`alerts` id=6, `created_at="2026-12-14T17:24:00+09:00"`, `status="SENT"`, `attempts=1`, `message_id="69"`, `keyboard=1` 2x2 고정 메뉴 포함) 전송 완료, `telegram_poll.alive=True` (`last_error=None`), `alert_stats.total_failures=0`, HTTP 409 오류 0건(`getUpdates` 직접 호출 0회).
+    - 주문 0건 근거: `v29live.db` (`mode=ro`) `orders` `0`건, `kv.link:475050` `null`, `kv.halts` `None`, `heartbeat.open_orders=0`, `/var/lib/kiwoom-v29-live` (`kiwoom-v29:kiwoom-v29 0750`) 쓰기 권한 정상.
+    - 매직스플릿 무변경·무간섭: `magicsplit-telegram.service` `active (running)` (`MainPID=748482`) 유지 및 `/home/hatch/magicsplit/keys`·`/home/hatch/magicsplit/data`·`/home/hatch/keys` 무변경 확인.
+
