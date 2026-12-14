@@ -342,7 +342,10 @@ class Runner:
         at = self.now().isoformat(timespec="seconds")
         before = self.current(code, field)
         try:
-            C.write_symbol_value(self.cfg["_path"], code, field, value)
+            C.write_symbol_value(
+                self.cfg["_path"], code, field, value,
+                runtime_path=self.cfg.get("_runtime_path") or C.resolve_runtime_path(self.cfg),
+            )
         except (C.ConfigError, OSError) as e:
             self.store.log_setting(at, code, field, before, value, source, ref, "FILE_ERROR")
             return "설정 파일에 쓰지 못해 바꾸지 않았습니다: %s" % e
@@ -371,7 +374,10 @@ class Runner:
         if err:
             return "추가하지 않았습니다: " + err
         try:
-            C.add_symbol(self.cfg["_path"], dict(spec, core_ratio=0.19, enabled=True))
+            C.add_symbol(
+                self.cfg["_path"], dict(spec, core_ratio=0.19, enabled=True),
+                runtime_path=self.cfg.get("_runtime_path") or C.resolve_runtime_path(self.cfg),
+            )
         except (C.ConfigError, OSError) as e:
             self.store.log_setting(at, spec["code"], "add", "", json.dumps(spec), source, ref, "FILE_ERROR")
             return "설정 파일에 쓰지 못해 추가하지 않았습니다: %s" % e

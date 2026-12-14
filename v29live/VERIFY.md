@@ -2155,3 +2155,60 @@ sudo -n systemctl start kiwoom-v29-live.service
 
 1. **별도 계좌 `account_no`·`account_label` 입력 확인**: 현재 `/etc/kiwoom-v29-live/config.json`의 `account_no`·`account_label`은 빈 값(`""`)입니다(`dryrun`은 통과하나 `mode=real` 전환 시 필수). 이 별도 계좌의 10자리 `account_no`와 `account_label` 값을 확인·제공해 주시겠습니까?
 2. **`mode=real` 전환 전 유보금(`500000`) 및 외부 경보 설정**: `risk.min_cash_reserve_krw=500000`을 확정 반영했으나, item 84 입금 비율(`110.0%`) 기준으로 `mode=real` 전환 시 실전 매수 가용 여력이 약 `60%` 수준으로 제한될 수 있습니다. 실전 전환 시 유보금을 유지할지(또는 입금/조정할지)와 `--check` 경고 2건(`risk.alert_fallback_webhook`, `risk.watchdog_ping_url`) 입력 일정을 확인 부탁드립니다.
+
+## item 86 — dryrun 후속 정리: 계좌 반영·시드 저장 경로 수정안·메뉴 로그·경고 수용 (1단계, 2026-12-14)
+
+- **기준 커밋 동기화**: SSH 배포키로 원격 `main` fetch 후 `FETCH_HEAD` = `d9f7468f8f1c6e09d07365a5319e27efc42bf5f2` (item 85 최종) 일치 확인. 로컬 작업 브랜치 `kiwoom-v29-dryrun-cleanup` 커밋(push 미실시, `/opt/kiwoom-v29-live` 덮어쓰기·서비스 재시작 미실시; 테스트 작성 및 교차 검증 후 후속 단계 진행).
+- **역할 분리 및 금지사항 준수**: `tests/` 파일 미수정, `v29live/engine_v29.py` 미수정, 실전·모의 주문 0건, 주문/취소 TR 0회, `mode=real` 전환 없음, 텔레그램 `getUpdates` 0회(409 충돌 방지), 비밀값·토큰·계좌번호·원시 `chat_id`·정확한 실계좌 원화 금액 출력 및 기록 0건, 매직스플릿 파일·키·DB·서비스 무접근·무변경.
+
+### 1. `account_no`·`account_label` 확인 및 `/etc/kiwoom-v29-live/config.json` 반영
+
+- **코드 및 API 확인**:
+  - 저장소 내 현행 키움 클라이언트(`v29live/kiwoom_client.py`, 지시문의 `kiwoom.py` 해당)에는 `ka00001` TR이 구현돼 있지 않으며, 기존 item 83에서 확인한 `au10001`·`kt00018`·`kt00001` 응답에도 `acctNo`/`acnt_no`가 포함되지 않았다.
+  - 키움 실전 REST API 계좌번호조회 TR **`ka00001`** (`POST https://api.kiwoom.com/api/dostk/acnt`, `{}`)를 `kiwoom-v29` 권한으로 메모리 내 1회 읽기 전용 조회한 결과, `au10001`은 기존 만료 시각(`expires_dt=20261215115627`)과 동일한 토큰을 반환해 실행 중인 `dryrun` 서비스와 토큰 경합이 없었고, `ka00001`은 `HTTP 200`, `return_code=0`, `return_msg="정상적으로 처리되었습니다"`, **10자리 `acctNo`**(`len=10`, `digits=10`)를 반환했다(주문/취소 0건, 값 미출력).
+- **설정 백업 및 반영**:
+  - 백업: `/etc/kiwoom-v29-live/backup_item86/config.json.pre_item86` (`root:root`, 디렉터리 `0700`, 파일 `0400`, SHA-256 `8538575c66350fb61c5b08aa8554c19cbdd8f93d45bb722ed93bca26277bab2d`).
+  - 반영: `/etc/kiwoom-v29-live/config.json` (`root:kiwoom-v29 0640` 유지, SHA-256 `8264355886c0b03afbf793168c8e9a2fa64c7f991499913db7c3f98b2aea5cd3`)에 10자리 `account_no`를 기록하고, 계좌번호가 포함되지 않는 비숫자 별칭 `account_label="v29-separate"`를 설정했다(계좌번호 원문 미출력·미기재).
+  - 반영 후 `kiwoom-v29` 권한 `--check`: 종료 코드 `0`, `BLOCKED` 0건, 경고 2건(`risk.alert_fallback_webhook`, `risk.watchdog_ping_url`).
+
+### 2. 텔레그램 시드 변경 저장 확인 및 쓰기 가능 경로 수정안 구현
+
+- **실서비스 권한·저장 경로 확인**:
+  - `/etc/kiwoom-v29-live` (`root:kiwoom-v29 0750`), `config.json` (`root:kiwoom-v29 0640`), `kiwoom-v29-live.service` (`User=kiwoom-v29`, `ProtectSystem=strict`, `ReadWritePaths=/var/lib/kiwoom-v29-live`) 구조상 기존 `config.write_symbol_value` / `config.add_symbol`은 `/etc/kiwoom-v29-live`에 임시 파일 생성을 시도해 `FILE_ERROR`로 차단된다(`v29live.db` `settings_log` `0`건 확인).
+  - 반면 `/var/lib/kiwoom-v29-live`는 `kiwoom-v29:kiwoom-v29 0750`이며 유닛 `ReadWritePaths`로 쓰기가 허용돼 있다.
+- **최소 수정 구현 (`v29live/config.py`, `v29live/runner.py`)**:
+  - `v29live/config.py`:
+    - `resolve_runtime_path(c)` 추가: `<db_path>.runtime.json` (운영 경로 `/var/lib/kiwoom-v29-live/v29live.db.runtime.json`, `0600` `kiwoom-v29:kiwoom-v29`).
+    - `write_symbol_value(..., runtime_path=None)` 및 `add_symbol(..., runtime_path=None)`: 기본 설정 파일 쓰기를 먼저 시도하되 읽기 전용/권한 오류(`PermissionError` / `EACCES` / `EPERM` / `EROFS`) 발생 시 `validate()` 검증을 통과한 변경분만 `<db_path>.runtime.json`에 원자적으로 저장(`_atomic_write`). (기본 설정 파일에 쓰기가 가능한 테스트·환경에서는 기존과 동일하게 `config.json`에 기록해 기존 동작과 하위 호환 유지.)
+    - `load(path)`: `config.json` 병합 후 `<db_path>.runtime.json`의 시드·코어비율 오버라이드(`symbols`) 및 추가 종목(`added_symbols`)을 적용한 뒤 `validate()` 수행(읽기 전용 유지, `--check`·`--watchdog-status` 파일 쓰기 없음). 오버라이드 항목마다 `base` 값을 함께 기록해, 추후 관리자가 `config.json`의 해당 필드를 직접 수정한 경우 관리자 수동 편집이 우선하도록 처리.
+  - `v29live/runner.py`:
+    - `Runner.request` 및 `Runner.add_symbol`이 `self.cfg.get("_runtime_path") or C.resolve_runtime_path(self.cfg)`를 `config.write_symbol_value` / `config.add_symbol`에 전달하도록 수정.
+- **검증 결과 (프로덕션 코드 기준, `tests/` 미수정)**:
+  - 기존 관련 단위 테스트 실행:
+    - `PYTHONDONTWRITEBYTECODE=1 python3 -X utf8 -m unittest v29live.tests.test_telegram v29live.tests.test_safety -v` → `Ran 55 tests in 45.239s` **`OK`**
+    - `PYTHONDONTWRITEBYTECODE=1 python3 -X utf8 -m unittest v29live.tests.test_item70 v29live.tests.test_round3_items134 -v` → `Ran 47 tests in 7.392s` **`OK`**
+  - 격리 임시 디렉터리 스모크 시험(`etc` `0555`, `config.json` `0440`, 비특권 `hatch` 실행):
+    - 텔레그램 시드 변경(`1,000,000 -> 1,500,000`), 코어비율 변경(`19% -> 25%`), 종목 추가(`069500`) 모두 `FILE_ERROR` 없이 `<db_path>.runtime.json`에 저장되고 `config.json` 원본 SHA-256 불변 확인.
+    - 재시작(`C.load` → `Runner.start` → `--check`) 후 `475050` 시드 `1,500,000`·코어비율 `25%` 및 추가 종목 `069500` 유지, 추가 종목 시드 변경(`2,000,000`), 관리자 `config.json` 직접 수정 우선순위까지 확인(`SMOKE_READONLY_OVERRIDE_OK`).
+
+### 3. 텔레그램 메뉴 버튼 응답 로그 점검 (`getUpdates` 미호출)
+
+- `journalctl -u kiwoom-v29-live` 및 `/var/lib/kiwoom-v29-live/v29live.log` 확인 결과(`2026-12-14 07:49:09~26 UTC` = `16:49:09~26 KST`) 4개 고정 메뉴 버튼 모두 실제 클릭 응답이 정상 기록됐다(409 충돌·핸들러 예외 0건):
+  1. **`🔫 스나이퍼 레이더`** (`07:49:09,805 UTC`): `475050 ACE KPOP포커스` 현재가·VWAP·층 게이지(`0/7`)·게이트·오늘 수익(`3,116원`)·평가액·수익률 정상 응답.
+  2. **`🔄 잔고 동기화`** (`07:49:18,712 UTC`): `475050` 보유·코어 현금·40% 현금·수익 금고·`예수금(100%종목주문가능) 조회 안 함(dryrun)` 정상 응답.
+  3. **`⚙️ 전술 제어반`** (`07:49:22,519 UTC`): `현재: 🟢 매매 ON (새 주문 허용)` 및 인라인 제어 버튼(`panel_buttons`) 정상 응답.
+  4. **`🚀 시스템 업데이트`** (`07:49:26,982 UTC`): `kiwoom-v29-live v1`, 엔진 sha256 `b8397fecc095`, `mode dryrun`, 경고 상태 정상 응답.
+- 참고: `events` 테이블상 `16:00~16:16 KST` 구간에 일시적 `텔레그램 getUpdates 실패: URLError` 4건이 있었으나 자동 복구되어 `16:49 KST` 메뉴 응답 및 `heartbeat` (`telegram_poll.alive=true`, `last_error=null`)가 정상 유지됐다.
+
+### 4. 경고 2건 명시적 수용 (`accepted warnings`)
+
+- **`risk.alert_fallback_webhook` (미설정)**: `dryrun` 단계에서는 전용 텔레그램 봇(`@magic324342Bot`) 및 로컬 대체 로그(`/var/lib/kiwoom-v29-live/v29live.fallback.jsonl`)로 경보를 기록·확인하고, 외부 웹훅 미설정을 **명시적으로 수용(accepted warning)** 한다(`mode=real` 전환 전 재검토 필요; 현재 `real_start_blockers`가 `mode=real` 시작을 차단하는 안전장치 유지).
+- **`risk.watchdog_ping_url` (미설정)**: `dryrun` 단계에서는 `systemd` `Restart=on-failure`·`WatchdogSec=60` 및 매매 프로세스 상호 생존 확인(`check_watchdog_alive`)으로 운영하며, 외부 dead-man ping URL 미설정을 **명시적으로 수용(accepted warning)** 한다.
+
+### 5. 서비스 상태·재시작 필요 여부 및 Muse에게 묻는 질문
+
+- **현재 라이브 상태**: `kiwoom-v29-live.service` (`PID 739710`, `06:35:11 UTC` 기동) 및 `kiwoom-v29-live-watchdog.service` (`PID 739621`) 모두 `active (running)`, `--watchdog-status` `healthy=true`, `incidents=[]`, `open_orders=0`.
+- **재시작 필요 여부**: `/etc/kiwoom-v29-live/config.json`의 `account_no`·`account_label` 반영과 텔레그램 시드 저장 수정안(`config.py`, `runner.py`)은 아직 실행 중 프로세스(`/opt/kiwoom-v29-live` 커밋 `6af86701`)에 적용·재시작하지 않았다. 다음 단계(테스트 보강 및 교차 검증 완료) 후 `/opt/kiwoom-v29-live` 배포 및 `kiwoom-v29-live`·`kiwoom-v29-live-watchdog` 재시작이 필요하다.
+- **Muse에게 묻는 질문**:
+  1. `account_no`는 `ka00001` 응답으로 채웠고 `account_label`은 비숫자 별칭 `"v29-separate"`로 임시 입력했습니다. 로그용 `account_label`을 이대로 사용할지, 다른 별칭을 원하시는지 확인 부탁드립니다.
+  2. `risk.alert_fallback_webhook`과 `risk.watchdog_ping_url` 2건은 `dryrun` 단계 명시적 수용(accepted warnings)으로 기록했습니다. 향후 `mode=real` 전환 전 두 항목을 채울지, 별도 확인 정책으로 갈지 확인 부탁드립니다.

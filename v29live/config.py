@@ -1,5 +1,6 @@
 """설정 파일(JSON) 읽기·검증·한 값 고쳐 쓰기. 비밀값(키·토큰)은 파일 경로로만 받고 이 모듈은 열지 않는다."""
 import copy
+import errno
 import json
 import os
 import re
@@ -285,30 +286,175 @@ def real_start_blockers(c):
     return out
 
 
+def resolve_runtime_path(c):
+    """런타임 설정 오버라이드 파일 경로(텔레그램 시드/코어비율/종목 추가 영속). db_path 옆의 쓰기 가능 경로."""
+    return os.path.abspath(str(c["db_path"])) + ".runtime.json"
+
+
+def _is_readonly_error(exc):
+    return isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM, errno.EROFS)
+
+
+def _same_value(a, b):
+    if a is None or b is None:
+        return a is b
+    try:
+        return abs(float(a) - float(b)) <= 1e-9
+    except (TypeError, ValueError):
+        return a == b
+
+
+def _load_runtime(rt_path):
+    if not rt_path or not os.path.exists(rt_path):
+        return {"symbols": {}, "added_symbols": []}
+    try:
+        with open(rt_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ConfigError("런타임 설정 파일 읽기 오류(%s): %s" % (rt_path, e)) from None
+    if not isinstance(data, dict):
+        raise ConfigError("런타임 설정 파일 형식 오류(%s): JSON 객체여야 함" % rt_path)
+    syms = data.get("symbols") or {}
+    added = data.get("added_symbols") or []
+    if not isinstance(syms, dict) or not isinstance(added, list):
+        raise ConfigError("런타임 설정 파일 형식 오류(%s)" % rt_path)
+    return {"symbols": syms, "added_symbols": added}
+
+
+def _apply_runtime_overrides_data(merged, rt):
+    syms = rt.get("symbols") or {}
+    added = rt.get("added_symbols") or []
+    if not syms and not added:
+        return merged
+    for s in merged.get("symbols") or []:
+        code = str(s.get("code", ""))
+        ov = syms.get(code)
+        if not isinstance(ov, dict):
+            continue
+        for field in ("seed", "core_ratio"):
+            if field not in ov:
+                continue
+            entry = ov[field]
+            if isinstance(entry, dict) and "value" in entry:
+                if "base" in entry:
+                    cur = s.get(field)
+                    if _same_value(cur, entry["base"]) or _same_value(cur, entry["value"]):
+                        s[field] = entry["value"]
+                else:
+                    s[field] = entry["value"]
+            elif entry is not None and not isinstance(entry, dict):
+                s[field] = entry
+    existing_codes = {str(x.get("code", "")) for x in merged.get("symbols") or []}
+    excl = {str(x) for x in merged.get("exclude_symbols") or []}
+    for spec in added:
+        if not isinstance(spec, dict):
+            raise ConfigError("런타임 설정 added_symbols 항목 형식 오류")
+        code = str(spec.get("code", ""))
+        if code in existing_codes or code in excl:
+            continue
+        item = copy.deepcopy(spec)
+        ov = syms.get(code)
+        if isinstance(ov, dict):
+            for field in ("seed", "core_ratio"):
+                entry = ov.get(field)
+                if isinstance(entry, dict) and "value" in entry:
+                    item[field] = entry["value"]
+                elif entry is not None and not isinstance(entry, dict):
+                    item[field] = entry
+        merged.setdefault("symbols", []).append(item)
+        existing_codes.add(code)
+    return merged
+
+
+def _apply_runtime_overrides(merged, rt_path):
+    return _apply_runtime_overrides_data(merged, _load_runtime(rt_path))
+
+
 def load(path):
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
-    c = validate(_merge(DEFAULTS, raw))
+    merged = _merge(DEFAULTS, raw)
+    rt_path = resolve_runtime_path(merged)
+    merged = _apply_runtime_overrides(merged, rt_path)
+    c = validate(merged)
     c["_path"] = os.path.abspath(path)
+    c["_runtime_path"] = rt_path
     return c
 
 
-def write_symbol_value(path, code, field, value):
-    """설정 파일에서 한 종목의 한 값만 바꿔 원자적으로 다시 쓴다(텔레그램 변경 영속). -> 이전 값"""
+def _effective_symbol_value(sym, rt, code, field):
+    ov = (rt.get("symbols") or {}).get(code)
+    if isinstance(ov, dict) and field in ov:
+        entry = ov[field]
+        if isinstance(entry, dict) and "value" in entry:
+            return entry["value"]
+        if not isinstance(entry, dict):
+            return entry
+    return sym.get(field)
+
+
+def _drop_runtime_field(rt, code, field):
+    syms = rt.get("symbols") or {}
+    ov = syms.get(code)
+    if not isinstance(ov, dict) or field not in ov:
+        return False
+    ov.pop(field, None)
+    if not ov:
+        syms.pop(code, None)
+    return True
+
+
+def _ensure_parent(path):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
+def write_symbol_value(path, code, field, value, runtime_path=None):
+    """설정 파일(쓰기 불가 시 런타임 오버라이드 파일)에 한 종목의 한 값을 원자적으로 기록한다. -> 이전 값"""
     if field not in ("seed", "core_ratio"):
         raise ConfigError("바꿀 수 없는 항목: %s" % field)
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
-    old = None
-    for s in raw.get("symbols", []):
-        if str(s.get("code")) == code:
-            old = s.get(field)
-            s[field] = value
-            break
-    else:
+    merged_base = _merge(DEFAULTS, copy.deepcopy(raw))
+    rt_path = runtime_path or resolve_runtime_path(merged_base)
+    rt = _load_runtime(rt_path)
+    raw_sym = next((s for s in raw.get("symbols", []) if str(s.get("code")) == code), None)
+    added_sym = next((s for s in rt["added_symbols"] if str(s.get("code")) == code), None)
+    if raw_sym is None and added_sym is None:
         raise ConfigError("설정 파일에 %s 가 없음" % code)
-    validate(_merge(DEFAULTS, json.loads(json.dumps(raw))))   # 고친 결과도 검증을 통과해야 쓴다
-    _atomic_write(path, raw)
+
+    if raw_sym is not None:
+        base_val = raw_sym.get(field)
+        old = _effective_symbol_value(raw_sym, rt, code, field)
+        raw_sym[field] = value
+        candidate = _apply_runtime_overrides_data(_merge(DEFAULTS, copy.deepcopy(raw)), copy.deepcopy(rt))
+        for s in candidate.get("symbols", []):
+            if str(s.get("code")) == code:
+                s[field] = value
+        validate(candidate)
+        try:
+            _atomic_write(path, raw)
+        except OSError as e:
+            if not _is_readonly_error(e) or not rt_path:
+                raise
+            rt["symbols"].setdefault(code, {})[field] = {"value": value, "base": base_val}
+            _ensure_parent(rt_path)
+            _atomic_write(rt_path, rt)
+            return old
+        if _drop_runtime_field(rt, code, field):
+            if rt["symbols"] or rt["added_symbols"]:
+                _atomic_write(rt_path, rt)
+            elif os.path.exists(rt_path):
+                os.unlink(rt_path)
+        return old
+
+    old = _effective_symbol_value(added_sym, rt, code, field)
+    added_sym[field] = value
+    _drop_runtime_field(rt, code, field)
+    validate(_apply_runtime_overrides_data(_merge(DEFAULTS, copy.deepcopy(raw)), copy.deepcopy(rt)))
+    _ensure_parent(rt_path)
+    _atomic_write(rt_path, rt)
     return old
 
 
@@ -326,13 +472,31 @@ def _atomic_write(path, raw):
         raise
 
 
-def add_symbol(path, spec):
-    """설정 파일 symbols 끝에 한 종목 추가(검증 통과 시에만). 다음 재시작 때 반영."""
+def add_symbol(path, spec, runtime_path=None):
+    """설정 파일(쓰기 불가 시 런타임 오버라이드 파일) symbols 끝에 한 종목 추가. 다음 재시작 때 반영."""
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
-    raw.setdefault("symbols", []).append({k: spec[k] for k in ("code", "seed", "core_ratio", "market", "etf", "enabled")})
-    validate(_merge(DEFAULTS, json.loads(json.dumps(raw))))
-    _atomic_write(path, raw)
+    merged_base = _merge(DEFAULTS, copy.deepcopy(raw))
+    rt_path = runtime_path or resolve_runtime_path(merged_base)
+    rt = _load_runtime(rt_path)
+    new_entry = {k: spec[k] for k in ("code", "seed", "core_ratio", "market", "etf", "enabled")}
+    code = str(new_entry["code"])
+    if any(str(s.get("code")) == code for s in raw.get("symbols", [])) or any(
+            str(s.get("code")) == code for s in rt["added_symbols"]):
+        raise ConfigError("같은 종목이 두 번: %s" % code)
+    raw_copy = copy.deepcopy(raw)
+    raw_copy.setdefault("symbols", []).append(dict(new_entry))
+    validate(_apply_runtime_overrides_data(_merge(DEFAULTS, raw_copy), copy.deepcopy(rt)))
+    try:
+        _atomic_write(path, raw_copy)
+        return
+    except OSError as e:
+        if not _is_readonly_error(e) or not rt_path:
+            raise
+    rt["added_symbols"].append(new_entry)
+    validate(_apply_runtime_overrides_data(_merge(DEFAULTS, copy.deepcopy(raw)), copy.deepcopy(rt)))
+    _ensure_parent(rt_path)
+    _atomic_write(rt_path, rt)
 
 
 def read_secret_file(path, what):
