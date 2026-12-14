@@ -2301,5 +2301,28 @@ sudo -n systemctl start kiwoom-v29-live.service
   - 전체 오프라인 unittest (`PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v`): `Ran 340 tests in 609.644s — OK (skipped=1)` (실패 0건, 오류 0건; 건너뜀 1건: `test_engine_repro.RealDataRepro.test_475050_fills_byte_identical` — `V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀`).
   - 경계/결함 점검: 1단계 구현(`a441037e554a4874f5e4ed2514f99d102287982d`)에서 기능 결함 미발견(모든 시험 통과). 단, `FakeKiwoom` 기본 클래스는 `ka10001`/`ka10100` 미정의로 `Client.stock_info()` 호출 시 분봉 폴백 경로를 타므로, `test_item87_telegram_menu.py`의 `QuoteFakeKiwoom`으로 `ka10001`/`ka10100` 응답 및 오류 경로를 별도 검증했다.
 
+### item 87 독립 교차 검증, `/opt` 배포·서비스 재시작 메뉴 확인 및 `main` push (3단계 검증·배포 워커, 2026-12-14)
+
+- **판정: `VERDICT: PASS`** (실전·모의 주문 0건, 실전·모의 API 호출 0건, 텔레그램 `getUpdates` 직접 호출 0회, 비밀값·토큰·계좌번호·원시 `chat_id`·정확한 원화 금액 미기재).
+- **1) 원격 계보·변경 파일 검증**:
+  - SSH 배포키(`~/.ssh/kiwoom_v29_live_deploy`)로 `git@github.com:now4happy/kiwoom-v29-live.git` `main`을 fetch한 `FETCH_HEAD`(`98dcf6843ab69035c9cb5b9b3d66e850e448606f`)에서 `a441037e554a4874f5e4ed2514f99d102287982d` → `1d35ce43da28560ed09a9feea9201a9d32fa19e1`까지의 fast-forward 계보를 확인했다.
+  - `git diff --stat 98dcf684..1d35ce43` 결과 변경 파일은 `v29live/config.py`, `v29live/kiwoom_client.py`, `v29live/runner.py`, `v29live/telegram_bot.py`, `v29live/tests/test_item87_telegram_menu.py`, `v29live/tests/test_telegram.py`, `v29live/VERIFY.md` 7개뿐임을 확인했다(`v29live/engine_v29.py` SHA-256 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3` 불변).
+- **2) 코드·테스트·보안 독립 감사**:
+  - `telegram_bot.py`·`kiwoom_client.py`·`runner.py`·`config.py` 및 테스트 diff 검토: 하단 고정 2x2 키보드(`REPLY_KEYBOARD`)에서 `"🚀 시스템 업데이트"` 제거 및 `"➕ 종목 추가"` 교체, 6자리 종목번호 입력 + `ka10001`/`ka10100`(및 미지원 시 분봉) 조회·확인 흐름, `exclude_symbols` 매직스플릿 종목 차단 없는 `"⚠️ 매직스플릿 종목입니다. 그래도 추가할까요?"` 안내·확인 후 `allow_excluded=True` 저장 및 재시작 유지, 중복 종목 차단, 읽기 전용 `/etc` 환경(`<db_path>.runtime.json`)에서의 추가 종목·매직스플릿 허용 종목·종목별 시드 조절 및 다회 재시작 영속 저장 구현·시험을 확인했다.
+  - Diff 및 `v29live/VERIFY.md` 보안 패턴 스캔 결과 봇 토큰·IPv4(테스트용 `127.0.0.1` 외)·홈 경로·계좌번호·원시 `chat_id`·정확한 실계좌 원화 금액 노출 0건을 확인했다.
+  - Python 3.10 AST 검사(`v29live/**/*.py` 45개 파일 `AST_OK count=45`) 및 전체 오프라인 unittest(`PYTHONDONTWRITEBYTECODE=1 python3.10 -X utf8 -m unittest discover -s v29live/tests -t . -v`) 직접 재실행 결과: **`Ran 340 tests in 405.305s — OK (skipped=1)`**(통과 `339`건, 건너뜀 `1`건 `test_475050_fills_byte_identical` — `'V29_REPRO_CSV 가 없으면 실제 데이터 재현은 건너뜀'`, 실패 `0`건, 오류 `0`건).
+- **3) `/opt/kiwoom-v29-live` 배포 및 유닛·권한 대조**:
+  - 두 서비스 정지 후 `/opt/kiwoom-v29-live`를 검증 커밋 `1d35ce43da28560ed09a9feea9201a9d32fa19e1`로 체크아웃하고 `__pycache__` 정리 및 `root:root` 소유·`go-w,a+rX` 권한으로 배포했다(`kiwoom-v29` 읽기·실행 가능, 쓰기 거부 확인).
+  - `/opt/kiwoom-v29-live/v29live/*.py` 18개 파일 SHA-256이 `1d35ce43`과 전수 일치함을 확인했다(`config.py` `a7ace104613671f5765829601847aca5f7201d658955e0e5697e81c064e0225f`, `kiwoom_client.py` `e9b2d5a78f0885a65c503bcd995f77b1681465b93ae680b0552fb544794314e4`, `runner.py` `64e01a15cddd9fa78fe48e3d981328565c46a421209e34bcf1e2e716ea6d2d47`, `telegram_bot.py` `3ff0fe690f566b2bb2b9f6e8df638c91bdcd2a19c56498a57f55ed1d4caab843`, `engine_v29.py` `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3`).
+  - `/etc/systemd/system/kiwoom-v29-live{,-watchdog,-alert@}.service` 3개 유닛이 `/opt/kiwoom-v29-live/v29live/systemd/*`와 `diff -u` 0차이로 일치함을 확인했다.
+- **4) `--check` 및 서비스 재시작 직후 새 2x2 메뉴·상태 확인**:
+  - `kiwoom-v29` 권한 `--check`: 종료 코드 `0`, `mode=dryrun`, `real_confirm` 비활성(`""`), `unknown_order_link="halt"`, `quote_env="real"`, `symbols=['475050']`, `exclude_symbols` `27`종목, `account_no` `10`자리 숫자 확인(값 미출력), 수용된 경고 2건(`risk.alert_fallback_webhook`, `risk.watchdog_ping_url`).
+  - `DEPLOY.md` / `DEPLOY_CHECKLIST.md` D3 순서로 `kiwoom-v29-live-watchdog.service` 선기동 후 `kiwoom-v29-live.service`를 기동했다:
+    - 두 유닛 모두 `enabled` / `active` (`watchdog` `pid=767521`, `trader` `pid=767532`), 기동 후 `/opt/kiwoom-v29-live` `git status --porcelain --ignored` 출력 없음.
+    - `--watchdog-status` (`kiwoom-v29`): 종료 코드 `0`, `process.state="RUNNING"` (`pid=767532`), `healthy=true`, `incidents=[]`, `active_alerts=[]`, `db.open_orders=0`, `db.pending_alerts=0`, `watchdog_self.seq=870`.
+    - 재시작 직후 2x2 메뉴 송신 및 무충돌 확인: `v29live.db` (`mode=ro`) `alerts` id=7(`created_at="2026-12-14T18:00:37+09:00"`, `status="SENT"`, `attempts=1`, `last_error=None`, `message_id="72"`, `keyboard=1`, `msg="v29 시작 (dryrun)\n상태: 정상"`), `v29live.log`(`09:00:37,179 UTC` `[TG] v29 시작 (dryrun) | 상태: 정상`), `telegram_bot.py` `REPLY_KEYBOARD` (`[['🔫 스나이퍼 레이더', '🔄 잔고 동기화'], ['⚙️ 전술 제어반', '➕ 종목 추가']]`, `"🚀 시스템 업데이트"` 제거됨) 송신 확인. `heartbeat` `telegram_poll.alive=true`(`last_error=null`), `alert_stats.total_failures=0`, `journalctl`·`events`에 HTTP 409 오류 0건(`getUpdates` 직접 호출 0회).
+    - 주문 0건·무간섭 확인: `v29live.db` (`mode=ro`) `orders` `0`건, `kv.link:475050` `null`, `kv.halts` 미등록, `heartbeat.open_orders=0`. `magicsplit-telegram.service` `active (running)` (`MainPID=748482`) 유지 및 `/home/hatch/magicsplit/keys`·`/home/hatch/magicsplit/data`·`/home/hatch/keys` mtime·소유·권한 무변경 확인.
+
+
 
 
