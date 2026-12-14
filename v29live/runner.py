@@ -74,6 +74,7 @@ class Runner:
             quote_errors_fn=lambda: self.errors,
         )
         self._stop_event = threading.Event()
+        self._stop_requested = False
         self._tg_thread = None
         self._hb_thread = None
         self._quote_thread = None
@@ -833,21 +834,33 @@ class Runner:
                                 self.apply_order_result(code, oid, res[1], res[2], m=(t.last_m or 0) + 1)
                         else:
                             t.e.pending = None
+                    except LedgerError as e:
+                        halt_reason = "원장 오류: %s" % e
                     except sqlite3.Error as e:
                         warn_msg = "%s 장 마감 주문 정리 DB 오류: %s: %s" % (code, type(e).__name__, e)
                     if t.e.pending and halt_reason is None:
                         self._close_retry_at[code] = self.now().timestamp() + watch_interval_s
                 if warn_msg is None and halt_reason is None and not t.e.pending:
+                    save_key = (code, "save")
+                    if throttle and self.now().timestamp() < self._close_retry_at.get(save_key, 0):
+                        continue
+                    prev_pending, prev_slot, prev_curve_len, prev_open = (
+                        t.e.pending, t.e.slot, len(t.e.curve), t.day_open
+                    )
                     t.end_day()
-                    self._close_retry_at.pop(code, None)
                     try:
                         self.save(code, None)
                     except sqlite3.Error as e:
+                        t.e.pending, t.e.slot, t.day_open = prev_pending, prev_slot, prev_open
+                        del t.e.curve[prev_curve_len:]
+                        self._close_retry_at[save_key] = self.now().timestamp() + watch_interval_s
                         warn_msg = "%s 장 마감 상태 저장 DB 오류: %s: %s" % (code, type(e).__name__, e)
                     else:
+                        self._close_retry_at.pop(code, None)
+                        self._close_retry_at.pop(save_key, None)
                         info_msg = "%s 장 마감 처리 %s: %d주 %d층" % (code, t.e.day, t.e.shares, len(t.e.stack))
             if warn_msg is not None:
-                self.log("warning", warn_msg, code)
+                self.log("warning", warn_msg, code, notify=True)
             if halt_reason is not None:
                 self.halt(code, halt_reason)
             if info_msg is not None:
@@ -1208,7 +1221,13 @@ class Runner:
             self._stop_event.wait(1.0)
 
     def start_background(self, start_telegram=False, start_quotes=False):
+        if self._stop_requested:
+            self._stop_event.set()
+            return
         self._stop_event.clear()
+        if self._stop_requested:
+            self._stop_event.set()
+            return
         if self._quote_pool is None:
             self._quote_pool = ThreadPoolExecutor(
                 max_workers=max(2, min(8, len(self.traders) + 1)), thread_name_prefix="v29-quote"
@@ -1226,6 +1245,7 @@ class Runner:
             self._quote_thread.start()
 
     def request_stop(self):
+        self._stop_requested = True
         self._stop_event.set()
 
     def stop(self, timeout=2.0, clean_shutdown=True):
@@ -1249,9 +1269,11 @@ class Runner:
     def run_forever(self):
         clean = True
         try:
-            self.start()
-            self.start_background(start_telegram=True, start_quotes=False)
-            while not self._stop_event.is_set():
+            if not self._stop_requested:
+                self.start()
+            if not self._stop_requested:
+                self.start_background(start_telegram=True, start_quotes=False)
+            while not self._stop_event.is_set() and not self._stop_requested:
                 try:
                     self.tick_quotes(nonblocking_multi=True)
                 except Exception as e:

@@ -279,8 +279,10 @@ class Client:
                 i += 1
                 self._sleep(1.0 * i)
                 continue
+            if not isinstance(data, dict):
+                raise KiwoomError("%s 응답 형식 오류: %s" % (api_id, type(data).__name__))
             if str(data.get("return_code")) == "0":
-                return data, h
+                return data, h or {}
             if self._token_error(data) and not renewed:
                 renewed = True
                 self.ensure_token(force=True, failed_token=tok)
