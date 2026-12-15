@@ -68,6 +68,7 @@ class Broker:
     def __init__(self, client, store, cfg, log, now, lock=None, lock_for_code=None):
         self.c, self.s, self.cfg, self.log, self.now = client, store, cfg, log, now
         self.mode = cfg["mode"]
+        self.stop_orders = None
         self.account_no = (cfg.get("account_no") or "").replace("-", "")
         self.account = "%s(%s)" % (cfg.get("account_label") or "계좌", "real" if self.mode == "real" else "mock")
         self._lock = lock or threading.RLock()
@@ -305,6 +306,8 @@ class Broker:
         err = None
         target = "ACCEPTED"
         try:
+            if self.stop_orders is not None and self.stop_orders.is_set():
+                raise OrderRejected("종료 중 신규 주문 차단")
             ord_no = self.c.limit_order(o["side"], o["code"], int(o["qty"]), int(o["price"]))
         except OrderRejected as e:
             target = "REJECTED"

@@ -109,10 +109,22 @@ class Trader:
     def apply_result(self, m, qty, px):
         """pending 주문의 최종 체결 수량·평균가를 엔진에 넣는다. qty=0 이면 미체결 취소."""
         e = self.e
-        od, e.pending = e.pending, None
+        od = e.pending
         if od is None:
             raise LedgerError("반영할 주문이 없음")
         side = od[0]
+        if qty > 0 and side == "B":
+            if qty > od[2]:
+                raise LedgerError("주문 수량보다 많이 체결됨 %s > %s" % (qty, od[2]))
+            cap = int(e.available() // (px * (1 + FEE)))
+            if qty > cap:   # 엔진 fill_buy 가 수량을 잘라 실제 보유와 달라진다
+                raise LedgerError("엔진 가용 자금으로 기록할 수 없는 체결 %s주 (가능 %s주)" % (qty, cap))
+        elif qty > 0:
+            lots = od[2]
+            total = sum(x.q for x in lots)
+            if qty > total:
+                raise LedgerError("매도 주문 수량보다 많이 체결됨 %s > %s" % (qty, total))
+        e.pending = None
         if qty <= 0:
             e.n["unfilled_buy" if side == "B" else "unfilled_sell"] += 1
             if side == "B":
@@ -123,17 +135,8 @@ class Trader:
             e.n["late_buy" if side == "B" else "late_sell"] += 1
             e.n["late_max"] = max(e.n["late_max"], gap)
         if side == "B":
-            if qty > od[2]:
-                raise LedgerError("주문 수량보다 많이 체결됨 %s > %s" % (qty, od[2]))
-            cap = int(e.available() // (px * (1 + FEE)))
-            if qty > cap:   # 엔진 fill_buy 가 수량을 잘라 실제 보유와 달라진다
-                raise LedgerError("엔진 가용 자금으로 기록할 수 없는 체결 %s주 (가능 %s주)" % (qty, cap))
             e.fill_buy(m, px, qty, od[3], od[4])
             return ("B", qty, px, od[3])
-        lots = od[2]
-        total = sum(x.q for x in lots)
-        if qty > total:
-            raise LedgerError("매도 주문 수량보다 많이 체결됨 %s > %s" % (qty, total))
         if qty == total:
             e.fill_sell(m, px, lots, od[3])
         else:                                       # 부분 체결: 주문 층 순서(1층 먼저)대로 배분

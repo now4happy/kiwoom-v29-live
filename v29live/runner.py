@@ -5,6 +5,7 @@
 - mock: mockapi.kiwoom.com 에 주문까지 보낸다.
 - real: api.kiwoom.com 에 실전 주문. 설정에 mode="real" 과 real_confirm 을 함께 적어야 한다.
 """
+import copy
 import json
 import logging
 import os
@@ -45,12 +46,14 @@ class Runner:
         self._lock = threading.RLock()
         # item 71: DB 에 아직 기록하지 못한 HALT {code: reason}. DB 쓰기 잠금 중에도 신규 주문을 즉시 막는다.
         self._unpersisted_halts = {}
-        self._unpersisted_pause = None
+        self._pause_marker = os.fspath(cfg["db_path"]) + ".pause"
+        self._unpersisted_pause = "DB 장애 후 중지 복구" if os.path.exists(self._pause_marker) else None
         self._close_retry_at = {}
         self._symbol_locks_guard = threading.Lock()
         self._symbol_locks = {}
         self.store = Store(cfg["db_path"], cfg.get("db_synchronous", "FULL"),
                            clock=lambda: self.now().timestamp())
+        self._last_err = {}
         self.alerts = None
         prefix = "" if self.mode == "real" else "[%s] " % self.mode.upper()
         self.tg = Telegram(cfg["telegram"], self.store, self.log, transport=tg_transport,
@@ -65,7 +68,6 @@ class Runner:
         self.specs = {s["code"]: s for s in cfg["symbols"] if s.get("enabled", True)}
         self.traders = {}
         self.errors = 0
-        self._last_err = {}
         self.next_poll = {}
         self.watcher = CancelWatcher(
             self.broker, self.store, cfg, self.log, self.now, lock=self._lock, lock_for_code=self.symbol_lock,
@@ -75,6 +77,10 @@ class Runner:
         )
         self._stop_event = threading.Event()
         self._stop_requested = False
+        if self.broker is not None:
+            self.broker.stop_orders = self._stop_event
+        if isinstance(client, Client):
+            client.stop_orders = self._stop_event
         self._tg_thread = None
         self._hb_thread = None
         self._quote_thread = None
@@ -210,22 +216,26 @@ class Runner:
             now_dt = now_dt or self.now()
             at = now_dt.isoformat(timespec="seconds")
             if t.e.pending is None:
-                if oid is not None and o is not None and o.get("state") == "DONE":
-                    self.store.mark_applied(oid, at)
-                if self.link(code) == oid:
-                    self.save(code, None)
+                if o is not None and o.get("state") == "DONE":
+                    self.halt(code, "미반영 DONE 주문의 pending 없음")
                 return False
             if m is None:
                 if now_dt.date().isoformat() == t.e.day:
                     m = max((t.last_m or 0) + 1, now_dt.hour * 60 + now_dt.minute)
                 else:
                     m = (t.last_m or 0) + 1
-            with self.store.tx():
-                if oid is not None and o is not None and o.get("state") == "DONE":
-                    if not self.store.mark_applied(oid, at):
-                        return False
-                fill_msg = self._apply(code, m, qty, px, emit_notify=False)
-                self.save(code, None)
+            before = copy.deepcopy(vars(t.e))
+            try:
+                with self.store.tx():
+                    if oid is not None and o is not None and o.get("state") == "DONE":
+                        if not self.store.mark_applied(oid, at):
+                            return False
+                    fill_msg = self._apply(code, m, qty, px, emit_notify=False)
+                    self.save(code, None)
+            except BaseException:
+                vars(t.e).clear()
+                vars(t.e).update(before)
+                raise
         if fill_msg:
             self.log("info", fill_msg, code, notify=True)
         return True
@@ -501,23 +511,34 @@ class Runner:
     def trading_on(self):
         return not self._paused_reason()
 
-    def pause(self, who):
+    def _set_pause(self, who):
         with self._lock:
             self._unpersisted_pause = who
-        try:
-            self.store.put("paused", who)
-        except sqlite3.Error as e:
-            log_.error("paused DB 기록 실패(메모리 차단 유지): %s: %s", type(e).__name__, e)
-        else:
-            with self._lock:
-                if self._unpersisted_pause == who:
-                    self._unpersisted_pause = None
+            try:
+                self.store.put("paused", who)
+            except sqlite3.Error as e:
+                log_.error("paused DB 기록 실패(메모리 차단 유지): %s", e)
+                # DB 잠금이 재시작까지 이어져도 명시적인 resume 전에는 차단한다.
+                with open(self._pause_marker, "wb") as marker:
+                    os.fsync(marker.fileno())
+            else:
+                self._unpersisted_pause = None
+
+    def pause(self, who):
+        self._set_pause(who)
         self.log("warning", "매매 OFF: 새 주문 멈춤 (%s)" % who)
 
     def resume(self, who):
         with self._lock:
+            self.store.put("paused", None)
+            try:
+                os.unlink(self._pause_marker)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                self._unpersisted_pause = "PAUSE 파일 삭제 실패"
+                raise
             self._unpersisted_pause = None
-        self.store.put("paused", None)
         self.log("info", "매매 ON: 새 주문 허용 (%s)" % who)
         h = self.halts()
         extra = ("\n종목 중지는 그대로입니다(점검 뒤 --clear-halt 로 해제): " +
@@ -714,16 +735,7 @@ class Runner:
             self.log("error" if err_cnt >= 2 else "warning", "%s 처리 오류(%d회 연속): %s" % (code, err_cnt, e), code)
             if err_cnt >= self.cfg["risk"]["max_consecutive_errors"]:
                 pause_reason = "API 오류 %d회 연속" % err_cnt
-                with self._lock:
-                    self._unpersisted_pause = pause_reason
-                try:
-                    self.store.put("paused", pause_reason)
-                except sqlite3.Error as e2:
-                    log_.error("paused DB 기록 실패(메모리 차단 유지): %s: %s", type(e2).__name__, e2)
-                else:
-                    with self._lock:
-                        if self._unpersisted_pause == pause_reason:
-                            self._unpersisted_pause = None
+                self._set_pause(pause_reason)
                 self.log("error", "API 오류 %d회 연속 -> 새 주문 멈춤" % err_cnt)
         except LedgerError as e:
             self.halt(code, "원장 오류: %s" % e)
@@ -973,6 +985,8 @@ class Runner:
             self.watcher.wake()
 
     def block_reason(self, code, latest):
+        if self._stop_requested or self._stop_event.is_set():
+            return "종료 중"
         if not latest:
             return "지난 봉(따라잡기 중) 판정이라 보내지 않음"
         if self.broker is not None:
@@ -1250,17 +1264,20 @@ class Runner:
 
     def stop(self, timeout=2.0, clean_shutdown=True):
         self._stop_event.set()
-        self.watcher.stop(timeout=timeout)
+        self.watcher.stop(timeout=None)
         self.alerts.stop(timeout=timeout)
         for attr in ("_quote_thread", "_tg_thread", "_hb_thread"):
             th = getattr(self, attr)
             if th is not None and th.is_alive() and th is not threading.current_thread():
-                th.join(timeout=timeout)
+                th.join()
             setattr(self, attr, None)
         pool = self._quote_pool
         self._quote_pool = None
         if pool is not None:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=True, cancel_futures=True)
+        self.persist_halts()
+        if self._unpersisted_pause is not None:
+            clean_shutdown = False
         try:
             self.write_heartbeat(clean_shutdown=clean_shutdown)
         except Exception:

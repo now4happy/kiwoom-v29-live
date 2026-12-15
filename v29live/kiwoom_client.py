@@ -221,6 +221,9 @@ class Client:
                 self._last_call = now
         if wait > 0:
             self._sleep(wait)
+        stop = getattr(self, "stop_orders", None)
+        if headers.get("api-id") in ("kt10000", "kt10001") and stop is not None and stop.is_set():
+            raise OrderRejected("종료 중 신규 주문 차단")
         try:
             return self._transport(self.base + path, body, dict(headers, **{"User-Agent": USER_AGENT}), self.timeout)
         finally:
@@ -420,6 +423,8 @@ class Client:
         headers = {"authorization": "Bearer " + tok, "api-id": api_id}
         try:
             data, _ = self._send(APIS[api_id], body, headers)
+        except OrderRejected:
+            raise
         except urllib.error.HTTPError as e:
             code = None
             try:

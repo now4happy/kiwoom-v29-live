@@ -120,7 +120,7 @@ class CancelWatcher:
         pool = self._pool
         self._pool = None
         if pool is not None:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=True)
 
     def wake(self):
         self._wake.set()
