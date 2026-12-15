@@ -2478,9 +2478,33 @@ sudo -n systemctl start kiwoom-v29-live.service
     - 재시작 직후 기동 알림·2x2 메뉴 송신 및 무충돌 확인: `v29live.db` (`mode=ro`) `alerts` id=8(`created_at="2026-12-15T07:34:41+09:00"`, `status="SENT"`, `attempts=1`, `last_error=None`, `message_id="85"`, `keyboard=1`, `msg="v29 시작 (dryrun)\n상태: 정상"`), `v29live.log`(`2026-12-14 22:34:41,304` `[TG] v29 시작 (dryrun) | 상태: 정상`), `heartbeat` `phase="running"`, `telegram_poll.alive=true`(`last_error=null`), `alert_stats.total_failures=0`, `journalctl`·`events`·`v29live.log`에 재시작 후 HTTP 409 및 오류 0건(`getUpdates` 직접 호출 0회).
     - 주문 0건·무간섭 확인: `v29live.db` (`mode=ro`) `orders` `0`건, `kv.link:475050` `null`, `kv.halts` 미등록, `heartbeat.open_orders=0`. `magicsplit-telegram.service` `active (running)` (`MainPID=789328`) 유지 및 `/home/hatch/magicsplit/keys`·`/home/hatch/magicsplit/data`·`/home/hatch/keys` mtime·소유·권한 무변경 확인.
 
+---
 
+### 9. item 88 지피티(codex exec) 독립 검증 결과 (2026-12-15)
 
-
-
+- **최종 판정**: **`반려`** (현재 커밋 `e24e77d1877f772f05e2bc6292c0ed33851b2e9c`의 `mode=real` 전환 보류, `mode=dryrun` 유지 권고)
+- **실행 정보 및 검증 범위**:
+  - **실행 명령**: `codex exec -s read-only -C <worktree> -o <tmp_out> -` (`OpenAI Codex v0.177.1`, 모델 `gpt-6.3-astra`, 종료 코드 `0`)
+  - **대상 커밋·diff**: `938ae44be395686fc1e2a7bc4b984af36a047a9a..e24e77d1877f772f05e2bc6292c0ed33851b2e9c` (변경 5개 파일: `v29live/VERIFY.md`, `v29live/__main__.py`, `v29live/kiwoom_client.py`, `v29live/runner.py`, `v29live/tests/test_item88_regression.py`; 합계 `+1,250 / -48`줄)
+  - **엔진 무변경 및 보안 준수**: `v29live/engine_v29.py` diff 0건·SHA-256 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3` 일치, Python 3.10 AST 검사 46개 파일 전부 통과(`AST_OK count=46`), item 88 테스트 메서드 27건 확인. 저장소 외부 경로(`/etc/kiwoom-v29-live`, `/var/lib/kiwoom-v29-live`, `/opt/kiwoom-v29-live`, 매직스플릿 등) 접근·네트워크 호출·주문 실행 0건, 비밀값·계좌번호·원시 `chat_id`·실계좌 원화 금액 미노출 확인.
+  - **실행 한계**: `-s read-only` 샌드박스 제약으로 임시 파일·SQLite·서브프로세스를 쓰는 전체 `unittest` 스위트(기존 기록 367건: 통과 366, 건너뜀 1)는 재실행하지 않았으며, 핵심 결함 3건(`_last_err` 미초기화, `resume()` 실패 시 `PAUSE` 소실, `LedgerError` 시 `pending` 유실)은 실제 소스 메서드를 AST로 추출해 메모리 내 가짜 객체로 단위 재현 확인.
+- **영역별 검증 요약**:
+  1. **7개 매매 로직 명세 일치 (`PASS` — 단 명세 표현 보완 필요)**: 원본 `engine_v29.py` 및 `REPORT.md` 상세 명세 기준 7개 로직(데드존·재장전·VWAP+HA 패스·추매 10분 게이트·개장 7분 쉴드·14시 이후 0주 진입 차단·T4 5단 래칫 및 `+6%` 하드캡)의 코드 구현 유지 확인. 단 `VERIFY.md:2340, 2346`은 `STEP2X` 예외·상단층 `WMA`/`L2` 별도 기준가·경계값 허용 여부, 그리고 `CAP6` 종가/지정가 체결 비보장·점화 해제 타이밍까지 정밀하게 서술할 필요 있음.
+  2. **6건 수정(`63a0621`·`b171061`) 및 9개 운영/장애 경로 (`FAIL` — P0 2영역 / P1 3건 잔존)**: 6건 수정 코드 반영 자체는 확인했으나, 실전 주문 허용 기준에서 아래 P0/P1 결함 및 승인 기준 충돌이 확인됨.
+- **핵심 근거 및 발견 결함 (등급·파일:줄번호)**:
+  1. **[P0] `Trader.apply_result` `LedgerError` 시 `pending` 유실 및 감시 경로 허위 `applied_at` 기록 가능성** (`v29live/trader.py:109-136`, `v29live/runner.py:212-217, 837-838, 864-865`, `v29live/watcher.py:167-170, 272-277`): `apply_result()`가 수량 초과/가용자금 검증 전에 `od, e.pending = e.pending, None`을 먼저 비우므로 `LedgerError` 발생 시 `halt()`는 걸리지만 `pending`은 복구되지 않음(메모리 재현: `ledger_exception_pending_cleared True`). 이후 `CancelWatcher` 등이 미반영 `DONE` 주문을 재처리하면 `runner.py:212-217`이 `t.e.pending is None`만 보고 원장 반영 없이 `store.mark_applied(oid, at)`을 기록할 위험이 있음.
+  2. **[P0] `Runner.apply_order_result` 중 `save()` SQLite 오류 시 메모리 엔진 상태 롤백 누락** (`v29live/runner.py:223-228`, `v29live/store.py:485-519`): `with self.store.tx():` 내부에서 `_apply()`가 Python 메모리 상태(보유 층·수량·현금·`pending`)를 먼저 바꾼 뒤 `self.save(code, None)`를 호출하므로 `save()` 실패 시 DB(`applied_at`·엔진 상태)만 롤백되고 메모리 변경은 그대로 남음(`runner.py:847-856` 롤백은 `end_day()`만 보호).
+  3. **[P0] DB 장애 중 `Runner.resume()` 실패 시 메모리 `PAUSE` 차단 소실** (`v29live/runner.py:494-521`): `resume()`이 `self.store.put("paused", None)` 호출 전에 `self._unpersisted_pause = None`을 먼저 제거하므로, DB 쓰기 잠금으로 `paused`가 메모리에만 있던 상태에서 `resume()` DB 쓰기가 실패하면 DB·메모리 양쪽에서 `PAUSE` 차단이 사라짐(메모리 재현: `failed_resume_pause_lost True`). 또한 `stop()` 시 미기록 `PAUSE` 영속 보장/재시작 안전 정책이 부재함.
+  4. **[P1] `Telegram` 초기화 오류 시 `Runner._last_err` 미초기화로 `AttributeError`** (`v29live/runner.py:54-68, 119-122`, `v29live/telegram_bot.py:95-99`): `self.alerts = None`(L54) 후 `Telegram(...)`(L56)을 생성하고 `self._last_err = {}`(L68)를 뒤에 할당해, 생성 중 `token_file` `ConfigError` 등으로 `log("error", ...)` 호출 시 `self._last_err.get(...)`(L119)에서 `AttributeError`가 발생함(메모리 재현 확인).
+  5. **[P1] `SIGTERM` 이후 진행 중 시세 작업의 신규 주문 전송 및 정상 종료 기록 경합** (`v29live/runner.py:760-775, 950-992, 1247-1265`, `v29live/__main__.py:85-99`): `block_reason()`에 종료 요청 검사가 없고 `stop()`이 스레드 풀 `shutdown(wait=False)` 직후 정상 종료 heartbeat·인스턴스 락을 해제하므로, 이미 제출된 시세 작업이 `SIGTERM` 직후 주문을 전송하거나 작업 완료 전에 락이 해제될 수 있음.
+  6. **[P1] `VERIFY.md` 체크리스트 S1~S6 모순·누락 및 테스트 커버리지 한계**:
+     - **모의 주문 수명주기 충돌**: `VERIFY.md:2400, 2411` S6는 모의 계좌 미보유 사유로 실전 첫 소액 주문 시 주문 수명주기를 최초 검증하도록 기술했으나, `DEPLOY.md:104, 358, 391`과 `DEPLOY_CHECKLIST.md:6-8, 26`은 실전 전 `dryrun → mock → real` 및 R4 모의 계좌 주문 수명주기(접수·부분체결·미체결·취소·`DONE`·`applied_at`·보유 대조) 검증을 필수로 요구함.
+     - **웹훅 우회 모순**: `VERIFY.md:2397` S3의 `allow_real_without_fallback_webhook` 허용 문구와 `DEPLOY.md:127-128`·`DEPLOY_CHECKLIST.md:32-34`의 우회 비활성화 및 `watchdog.py:344-349` `fallback_receipt.ok=true` 조건이 양립 불가.
+     - **S1~S6 누락 항목**: 일일 손실 한도 승인, 계좌/DB/락/로그/heartbeat 분리, `expect_watchdog`, 기존 미정리 주문·미반영 체결 및 가상 원장 승계/신규 `db_path` 시 `runtime.json` 미승계 처리, `종료 코드 3`(락 경합) 재기동 확인 누락.
+     - **테스트(`test_item88_regression.py` 27건) 한계**: 생성자 내부 오류, 실제 `Trader.apply_result` `LedgerError`, `_apply` 뒤 `save()` 실패, DB 잠금 중 `resume()` 실패, 실행 중 `SIGTERM` 경합, 데드존 다음 버킷 경계(`-0.99%`/`-1.00%`/`-1.01%`), 서브프로세스 transport/환경변수 격리가 검증되지 않음.
+- **실전(`mode=real`) 전환 전 필수 선결 조건 vs 참고/개선 권고**:
+  - **필수 선결 조건 (코드·회귀 테스트)**: (1) `Trader.apply_result()` 실패 시 `pending`·엔진 상태 복원 및 `Runner.apply_order_result()` 메모리/DB 원자성 보장 + `pending=None`만으로 허위 `applied_at` 방지, (2) `resume()` 저장 실패 시 메모리 `PAUSE` 유지 및 미기록 `PAUSE` 재시작 안전 정책 확정, (3) `Runner._last_err` 선초기화, (4) `SIGTERM` 이후 신규 주문 차단 및 작업 종료 확인 후 정상 종료/락 해제, (5) 위 P0/P1 실제 경로 회귀 테스트 추가 후 전체 오프라인 시험·`engine_v29.py` SHA-256 재검증.
+  - **필수 선결 조건 (운영·정책·배포 기준)**: (1) `risk.min_cash_reserve_krw` 유지/조정 또는 추가 입금(시드 110% 입금 기준 ~60% 가용 한도 및 6~7층 추매 차단 영향 확정), 일일 손실 한도, `account_label`, `dryrun` DB 백업·실전 독립 DB 및 `runtime.json` 승계 방식, `allow_excluded` 승인, 2027년 `special_sessions`·비-ETF 정책 확정, (2) `DEPLOY.md`/`DEPLOY_CHECKLIST.md` 기준 모의 계좌 주문 수명주기 검증, 외부 웹훅·dead-man ping 사람 수신 확인(`--fallback-test`/`--fallback-confirm`), 장중 하루 `dryrun` 관측, 실전 설정 `--check` 및 감시견 선기동·비상 대응 절차 확인.
+  - **참고/개선 권고**: (1) 전략 명세 문구(`STEP2X`·`CAP6`·래칫 해제 조건) 정밀화, (2) `kiwoom_client.py:247-250` 토큰 내부 자료형(`str`) 검증 및 `_keys()` 오류 분류 보완, (3) `runner.py:705-716` 종목별 API 오류 카운터 분리, (4) `runner.py:841` 마감 `HALT` 반복 스로틀 및 장기 미마감 감시, (5) 텔레그램 명령 수신 루프 장애 별도 감시, (6) `DEPLOY.md`/`DEPLOY_CHECKLIST.md` 최신화 및 `VERIFY.md:2341-2344, 2365-2369` 줄 번호 갱신.
 
 
