@@ -2518,3 +2518,17 @@ sudo -n systemctl start kiwoom-v29-live.service
 - Python 3.10.12 `python3 -m unittest discover -t . -s v29live/tests` 종료 0. 444.618초, 372건 중 통과 371, 실패·오류 0, V29_REPRO_CSV 미제공 재현 시험 1건 건너뜀. 신규 `test_item89.py` 5건 모두 통과. 가짜 전송 사용.
 - 작업 트리와 /opt 엔진 SHA-256 모두 `b8397fecc0952ac7be36e3cca4adffe98ac489d06c7f5a56bef02d341a4ad6b3` 무변경. /opt 수정 코드 적용 후 서비스 계정 --check 종료 0. 기존 감시견·매매 유닛 재시작 후 둘 다 enabled/active, healthy=true, RUNNING, incidents 0, 읽기 전용 조회 orders=0, mode=dryrun, real_confirm 비활성. 장중 재시작이 포함된 날은 S4 무중단 관측 완료로 간주하지 않는다.
 - 실전 전환 승인 없음. 실제 모의 계좌 R4와 웹훅·dead-man 사람 수신 확인은 미완료다. 실전 주문·매직스플릿 변경 없음.
+
+## Item 90 — 2026-12-16 실전 전환 승인 대기 (전환 차단 유지)
+
+원격 main 및 fast-forward 후 기준은 item 89 최종 `6ffebe36fee0582c02c5f44a977cc8ad551a72c9`. 엔진 SHA-256은 item 89와 동일. 24시간 관찰 충족은 item 90 지시 기준이다.
+
+- **알림** — 풀이님 진행 지시 item 90 §1에 따라 fallback webhook·watchdog ping 미설정 위험을 명시적으로 수용한다. 텔레그램 장애 시 외부 사용자 알림 경로가 없고 감시견 자체 중단도 외부에서 감지하지 못할 수 있다. DEPLOY R4 및 DEPLOY_CHECKLIST의 외부 수신 확인 요건, watchdog 수신증 검사와 우회 금지는 유지한다. 위험 수용만으로 실전 기동 조건을 충족하지 않는다.
+- **현금** — 설정 유지. 시드 대비 입금 110% 가정에서 보존 50%를 빼면 60%까지 사용 가능하다. 매도·다른 지출 없이 매층 예산을 전액 쓰면 60% × 19% × 1.0007 = 11.40798%, 5층 누적 57.0399%, 잔여 2.9601%다. 6층 누적 68.44788%, 7층 79.85586%이므로 정상 크기 추매는 6층부터 막힌다. 정수 수량·체결가에 따라 달라진다. broker._checks는 보존액과 수수료 포함 필요액의 합이 주문가능액을 넘으면 매수를 차단한다. dryrun에는 이 검사가 없다.
+- **R4** — test_cancel_watcher의 가짜 전송 시험에서 부분체결 합산·취소, 취소 직전 전량체결, 미체결 시간 초과, DONE 이후 재시작 단일 반영 통과. 별도 모의 자격증명이 확인되지 않아 키움 모의 서버 접수·취소 확인·settled_at/applied_at·보유 대조는 미실행이다. R4 미충족.
+- **수동 PAUSE** — 허용된 텔레그램에서 ⚙️ 전술 제어반 → 🔴 매매 OFF 전환 → 제어반을 다시 열어 현재 OFF 확인. 신규 주문만 막으며 기존 주문 취소·체결 감시는 계속한다. 응답이 없으면 정지로 간주하지 않는다. 미체결·미반영·보유 및 장애 원인을 대조한 뒤 🟢 매매 ON 전환 → 현재 ON 확인. 종목 HALT·일일 손실 제한은 별도다. `python3 -m unittest v29live.tests.test_item90` 통과. 격리 dryrun에서 실제 버튼 처리기와 임시 DB로 허용 → paused 저장 및 차단 → 해제 및 허용 확인. 운영 채팅 송수신은 시험하지 않았다.
+- **백업** — 장 마감 후 DEPLOY §3.3에 따라 매매 유닛 정지·inactive 확인 후 서비스 사용자로 legacy_check copy 실행(락 지정, 종료 0). `/var/lib/kiwoom-v29-live/backups/v29live-20261216-092527.db` 사본 SHA-256 `dfa440d4859ebd04fab1a1fdf89e75d0f1f366efb939727c116ae62e0b247790` 독립 대조 일치. integrity_check ok, orders 0, report 종료 0. 재기동 후 두 유닛 enabled/active, dryrun running, 감시견 활성 사고 0. 초기화·복원 없음. 승인 후에도 기존 DB와 백업은 보존하고 미정리 건과 계좌를 대조한 뒤 별도 빈 db_path로 신규 생성하며 runtime.json은 자동 승계하지 않는다.
+- **회귀** — Python 3.10.12에서 `python3 -m unittest -v v29live.tests.test_{item89,cancel_watcher,engine_repro}` 31건 중 30 통과, 1 skip. test_item89의 test_ 이하 이름 순으로 P0① ledger_error_retry_and_missing_pending_never_acknowledge, ② failed_save_then_retry_exactly_once, ③ resume_failure_and_restart, P1① missing_telegram_file, ② stop_during_token_wait_drains_before_final_heartbeat 모두 통과. P1③은 item 89 S3~S6과 배포 문서의 R4·우회 금지 수동 대조. 전체 시험 근거는 item 89 기록이다. V29_REPRO_CSV 부재로 실제 분봉과 원본 체결 내역 일치 여부는 보증하지 못한다. 합성 재현은 통과했고 원본 CSV와 V29_REPRO_FILLS 확보 후 재검증한다.
+- **매도세 수정안** — sell_tax에 2027년 날짜를 넣어 ETF 0 반환, 비-ETF KeyError 재현. 현재 ETF만 사용한다. 비-ETF 편입 전 시장·적용일별 확정 세율을 검증해 표에 추가하고 미지원 기간은 시작 검사에서 차단한다. 연도 경계·미지원 연도·ETF 회귀를 추가하며 전년도 세율을 임의 연장하지 않는다. 엔진 변경 없음.
+
+**Muse 질문** — R4용 별도 모의 계좌의 안전한 설정 위치는 어디인가요? 알림 미설정 수용과 현행 실전 필수 수신 검사를 어떻게 조정할까요? 6층부터 추매가 제한될 수 있는 현금 보존 비율을 유지할까요?
